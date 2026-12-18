@@ -6,7 +6,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://api.github.com; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>気象予報士試験 学習アプリ</title>
 <style>
 :root {
@@ -1073,6 +1073,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   }
 
   function save() {
+    if (W.sync) { W.sync.schedule(); }  /* send the changed records, when a destination is set */
     if (protectOriginal) { problem = PROTECT_MESSAGE; return false; }
     var s = storage();
     try {
@@ -1165,6 +1166,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   }
 
   function save() {
+    if (W.sync) { W.sync.schedule(); }  /* send the changed records, when a destination is set */
     if (protectOriginal) { problem = PROTECT_MESSAGE; return false; }
     var s = storage();
     try {
@@ -1249,6 +1251,198 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     all: function () { return records.slice(); },
     problem: function () { return problem; }
   };
+})();
+/* Sending the records to a private GitHub repository, so they can be read away from this device.
+   The only network use of the app: nothing is sent until the owner sets a repository, a key
+   (fine-grained token: Contents read and write on that repository only) and a device name in the
+   settings. The key stays in this browser's localStorage (wse.sync.v1); it is never in the HTML or
+   in an exported file. After every change of the records (an answer, an import, an erase), the
+   same file as "記録を書き出す" (wse-history, version 1, with exams) is written to
+   records/<device>.json, a few seconds later, so that answers in a row are sent once. */
+(function () {
+  "use strict";
+  var W = window.WSE = window.WSE || {};
+  var el = W.dom.el;
+  var KEY = "wse.sync.v1";
+  var STATUS_KEY = "wse.sync.status.v1";
+  var API = "https://api.github.com";
+  var DELAY_MS = 3000;
+  /* owner: a GitHub account name; repository: letters, digits, "_", ".", "-", but not "." or ".." alone */
+  var REPO = /^[A-Za-z0-9-]{1,39}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/;
+  var DEVICE = /^[a-z0-9-]{1,32}$/;
+  var timer = null;
+  var sending = false;
+  var again = false;
+
+  function storage() {
+    try { return window.localStorage; } catch (e) { return null; }
+  }
+
+  function readJson(key) {
+    var s = storage();
+    try { return s ? JSON.parse(s.getItem(key) || "null") : null; } catch (e) { return null; }
+  }
+
+  function writeJson(key, value) {
+    var s = storage();
+    try { if (s) { s.setItem(key, JSON.stringify(value)); return true; } } catch (e) { /* reported by the caller */ }
+    return false;
+  }
+
+  /* {repo, token, device} -> "" when usable, else what is wrong. */
+  function problemOf(config) {
+    if (!config || !REPO.test(config.repo || "")) { return "リポジトリは「持ち主/名前」の形で入れる。"; }
+    if (!config.token || /\s/.test(config.token)) { return "鍵（token）を入れる。"; }
+    if (!DEVICE.test(config.device || "")) { return "端末の名前は、半角の小文字・数字・「-」で 32 字まで。"; }
+    return "";
+  }
+
+  function config() {
+    var c = readJson(KEY);
+    return c && !problemOf(c) ? c : null;
+  }
+
+  function status() { return readJson(STATUS_KEY) || {}; }
+
+  function setStatus(value) { writeJson(STATUS_KEY, value); }
+
+  function base64(text) {
+    var bytes = new TextEncoder().encode(text);
+    var out = "";
+    for (var i = 0; i < bytes.length; i += 0x8000) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(out);
+  }
+
+  function request(c, method, body) {
+    var names = c.repo.split("/");
+    var url = API + "/repos/" + encodeURIComponent(names[0]) + "/" + encodeURIComponent(names[1]) +
+      "/contents/records/" + encodeURIComponent(c.device) + ".json";
+    return fetch(url, {
+      method: method, cache: "no-store",
+      headers: { "Authorization": "Bearer " + c.token, "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined
+    });
+  }
+
+  function reason(code) {
+    if (code === 401) { return "鍵が違うか、期限が切れている（401）。"; }
+    if (code === 403) { return "鍵に、このリポジトリへ書く権限が無い（403）。"; }
+    if (code === 404) { return "リポジトリが見つからない。名前か、鍵の対象のリポジトリを確かめる（404）。"; }
+    return "GitHub が受け付けなかった（" + code + "）。";
+  }
+
+  /* The sha of the file now in the repository, or null when there is none yet. */
+  function currentSha(c) {
+    return request(c, "GET").then(function (res) {
+      if (res.status === 404) { return null; }
+      if (!res.ok) { throw new Error(reason(res.status)); }
+      return res.json().then(function (file) { return file.sha || null; });
+    });
+  }
+
+  function put(c, content, retried) {
+    return currentSha(c).then(function (sha) {
+      var body = { message: "records: " + c.device + " " + new Date().toISOString(), content: content };
+      if (sha) { body.sha = sha; }
+      return request(c, "PUT", body);
+    }).then(function (res) {
+      if ((res.status === 409 || res.status === 422) && !retried) { return put(c, content, true); }
+      if (!res.ok) { throw new Error(reason(res.status)); }
+      return res;
+    });
+  }
+
+  /* Sends now. -> a promise of {ok, message}. */
+  function sendNow() {
+    var c = config();
+    if (!c) { return Promise.resolve({ ok: false, message: "送り先を、まだ入れていない。" }); }
+    if (sending) { again = true; return Promise.resolve({ ok: true, message: "送っている途中。終わったら、もう一度送る。" }); }
+    sending = true;
+    return Promise.resolve().then(function () {
+      var file = W.pure.exportHistory(W.history.all(), new Date().toISOString(), W.examLog.all());
+      return put(c, base64(JSON.stringify(file, null, 1)));
+    }).then(function () {
+      setStatus({ sentAt: Date.now(), error: "" });
+      return { ok: true, message: "送った。" };
+    }, function (error) {
+      var message = error && error.message && /[^\x00-\x7f]/.test(error.message) ? error.message : "通信できなかった（電波の届かない所では、次に記録が変わったときに送る）。";
+      setStatus(Object.assign({}, status(), { error: message, failedAt: Date.now() }));
+      return { ok: false, message: message };
+    }).then(function (result) {
+      sending = false;
+      if (again) { again = false; schedule(); }
+      return result;
+    });
+  }
+
+  /* Called by history.js and examlog.js after every change of the records. */
+  function schedule() {
+    if (!config()) { return; }
+    if (timer) { clearTimeout(timer); }
+    timer = setTimeout(function () { timer = null; sendNow(); }, DELAY_MS);
+  }
+
+  function dateText(ms) {
+    var d = new Date(ms);
+    var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  function statusText() {
+    if (!config()) { return "送り先を入れていないので、送らない（通信しない）。"; }
+    var s = status();
+    var parts = [s.sentAt ? "最後に送った日時: " + dateText(s.sentAt) : "まだ送っていない。"];
+    if (s.error && (!s.sentAt || s.failedAt > s.sentAt)) { parts.push("送れなかった: " + s.error); }
+    return parts.join("　");
+  }
+
+  function field(id, label, type, value, hint) {
+    var input = el("input", { class: "field", id: id, type: type, autocomplete: "off", spellcheck: "false" });
+    input.value = value || "";
+    return { input: input, node: el("div", {}, [el("label", { class: "title", for: id, text: label }), input,
+      hint ? el("p", { class: "sub", text: hint }) : null]) };
+  }
+
+  /* The part of the settings screen. */
+  function settingsSection() {
+    var saved = readJson(KEY) || {};
+    var repo = field("sync-repo", "リポジトリ（持ち主/名前）", "text", saved.repo, "例: band0000ball/weather-study-records");
+    /* A saved key is not put back into the field; an empty field keeps the saved key. */
+    var token = field("sync-token", "鍵（fine-grained token）", "password", "",
+      (saved.token ? "設定済み。入れ直すときだけ入れる。" : "") +
+      "このリポジトリの Contents の読み書きだけを許した鍵。この端末のブラウザの中にだけ置く。");
+    var device = field("sync-device", "この端末の名前", "text", saved.device || "iphone", "records/<名前>.json に送る。端末ごとに変える。");
+    var line = el("p", { class: "lead", id: "sync-status", role: "status", text: statusText() });
+    function show(text) { line.textContent = text; }
+    var saveButton = el("button", { class: "btn", type: "button", text: "保存して、今すぐ送る", on: { click: function () {
+      var next = { repo: repo.input.value.trim(), token: token.input.value.trim() || saved.token || "", device: device.input.value.trim() };
+      var problem = problemOf(next);
+      if (problem) { show(problem); return; }
+      if (!writeJson(KEY, next)) { show("この端末では、送り先を保存できない。"); return; }
+      saved = next;
+      token.input.value = "";
+      show("送っている。");
+      sendNow().then(function (r) { show(r.ok ? statusText() : "送れなかった: " + r.message); });
+    } } });
+    var clearButton = el("button", { class: "btn secondary", type: "button", text: "送り先を消す（送らなくする）", on: { click: function () {
+      var s = storage();
+      try { if (s) { s.removeItem(KEY); s.removeItem(STATUS_KEY); } } catch (e) { /* nothing to remove */ }
+      repo.input.value = ""; token.input.value = ""; saved = {};
+      show(statusText());
+    } } });
+    return el("div", {}, [
+      el("h2", { text: "成績の送り先（GitHub）" }),
+      el("p", { class: "lead", text: "入れると、記録が変わるたびに、書き出すファイルと同じ中身を、このリポジトリへ送る。送り先は、必ず非公開のリポジトリにする。入れなければ、通信しない。" }),
+      el("div", { class: "form-grid" }, [repo.node, token.node, device.node]),
+      line,
+      el("div", { class: "actions" }, [saveButton, clearButton])
+    ]);
+  }
+
+  W.sync = { schedule: schedule, sendNow: sendNow, settingsSection: settingsSection, problemOf: problemOf };
 })();
 /* Knowledge screens: subjects -> fields -> item list -> item. */
 (function () {
@@ -2717,6 +2911,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var meta = W.data.meta;
     app.appendChild(el("h1", { text: "設定" }));
     app.appendChild(el("div", { class: "form-grid" }, hideAreasSetting()));
+    app.appendChild(W.sync.settingsSection());
     app.appendChild(el("h2", { text: "このファイルについて" }));
     var lines = ["知識 " + meta.knowledge_count + " 項目、問題 " + meta.question_count + " 問。",
       meta.generated_at ? "作った日時: " + meta.generated_at : "作った日時: 記録していない。"];
