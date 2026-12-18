@@ -1258,7 +1258,10 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
    settings. The key stays in this browser's localStorage (wse.sync.v1); it is never in the HTML or
    in an exported file. After every change of the records (an answer, an import, an erase), the
    same file as "記録を書き出す" (wse-history, version 1, with exams) is written to
-   records/<device>.json, a few seconds later, so that answers in a row are sent once. */
+   records/<device>.json, a few seconds later, so that answers in a row are sent once.
+   What could not be sent (no signal, for instance) is sent again when the app is opened, when it
+   comes back to the screen, when the signal comes back, and every 5 minutes while it is open;
+   nothing is sent when everything has been sent. A closed page cannot send anything. */
 (function () {
   "use strict";
   var W = window.WSE = window.WSE || {};
@@ -1267,6 +1270,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   var STATUS_KEY = "wse.sync.status.v1";
   var API = "https://api.github.com";
   var DELAY_MS = 3000;
+  var RETRY_MS = 5 * 60 * 1000;
+  var OPEN_DELAY_MS = 2000;
   /* owner: a GitHub account name; repository: letters, digits, "_", ".", "-", but not "." or ".." alone */
   var REPO = /^[A-Za-z0-9-]{1,39}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/;
   var DEVICE = /^[a-z0-9-]{1,32}$/;
@@ -1361,14 +1366,15 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     if (!c) { return Promise.resolve({ ok: false, message: "送り先を、まだ入れていない。" }); }
     if (sending) { again = true; return Promise.resolve({ ok: true, message: "送っている途中。終わったら、もう一度送る。" }); }
     sending = true;
+    var takenAt = Date.now();  /* the records sent are those of this moment */
     return Promise.resolve().then(function () {
-      var file = W.pure.exportHistory(W.history.all(), new Date().toISOString(), W.examLog.all());
+      var file = W.pure.exportHistory(W.history.all(), new Date(takenAt).toISOString(), W.examLog.all());
       return put(c, base64(JSON.stringify(file, null, 1)));
     }).then(function () {
-      setStatus({ sentAt: Date.now(), error: "" });
+      setStatus(Object.assign({}, status(), { sentAt: takenAt, error: "" }));
       return { ok: true, message: "送った。" };
     }, function (error) {
-      var message = error && error.message && /[^\x00-\x7f]/.test(error.message) ? error.message : "通信できなかった（電波の届かない所では、次に記録が変わったときに送る）。";
+      var message = error && error.message && /[^\x00-\x7f]/.test(error.message) ? error.message : "通信できなかった（電波が戻ったとき・次に開いたとき・開いている間は 5 分ごとに、送り直す）。";
       setStatus(Object.assign({}, status(), { error: message, failedAt: Date.now() }));
       return { ok: false, message: message };
     }).then(function (result) {
@@ -1381,8 +1387,30 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   /* Called by history.js and examlog.js after every change of the records. */
   function schedule() {
     if (!config()) { return; }
+    setStatus(Object.assign({}, status(), { changedAt: Date.now() }));
     if (timer) { clearTimeout(timer); }
     timer = setTimeout(function () { timer = null; sendNow(); }, DELAY_MS);
+  }
+
+  /* True when the records changed after the last records sent (or nothing was ever sent). */
+  function unsent() {
+    var s = status();
+    return Boolean(config()) && (!s.sentAt || (s.changedAt || 0) >= s.sentAt);
+  }
+
+  /* Sends what could not be sent before; does nothing when all is sent or a send is coming. */
+  function retry() {
+    if (sending || timer || !unsent()) { return; }
+    sendNow();
+  }
+
+  function watch() {
+    setTimeout(retry, OPEN_DELAY_MS);
+    setInterval(retry, RETRY_MS);
+    window.addEventListener("online", retry);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible") { retry(); }
+    });
   }
 
   function dateText(ms) {
@@ -1396,6 +1424,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var s = status();
     var parts = [s.sentAt ? "最後に送った日時: " + dateText(s.sentAt) : "まだ送っていない。"];
     if (s.error && (!s.sentAt || s.failedAt > s.sentAt)) { parts.push("送れなかった: " + s.error); }
+    if (s.sentAt && unsent() && !sending && !timer) { parts.push("送れていない記録がある（次に開いたとき・電波が戻ったとき・5 分ごとに送り直す）。"); }
     return parts.join("　");
   }
 
@@ -1443,6 +1472,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   }
 
   W.sync = { schedule: schedule, sendNow: sendNow, settingsSection: settingsSection, problemOf: problemOf };
+  watch();
 })();
 /* Knowledge screens: subjects -> fields -> item list -> item. */
 (function () {
