@@ -481,11 +481,99 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return out;
   }
 
-  /* questions: [{id}] -> {id: status} for every question (answers to unknown questions are ignored). */
-  function statusMap(questions, records) {
-    var grouped = groupByQuestion(records);
+  /* ---------- weak points found in the practical exam (実技) ---------- */
+
+  var PRACTICAL_FORMAT = "wse-practical-weak";
+  var PRACTICAL_VERSION = 1;
+  var MAX_PRACTICAL_ITEMS = 1000;
+  var MAX_PRACTICAL_QUESTION = 40;
+  var MAX_PRACTICAL_POINT = 200;
+  var MAX_EXAM_NUMBER = 999;
+  var FUTURE_SLACK_MS = 24 * 60 * 60 * 1000;  /* a grading later than this after now is a mistyped date */
+
+  /* One item of the file, cleaned, or null when it cannot be used. known(id) -> bool. */
+  function practicalItem(raw, known, latest) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) { return null; }
+    if (typeof raw.exam !== "number" || raw.exam % 1 !== 0 || raw.exam < 1 || raw.exam > MAX_EXAM_NUMBER) { return null; }
+    if (raw.paper !== 1 && raw.paper !== 2) { return null; }
+    if (typeof raw.question !== "string" || !raw.question.trim() || raw.question.length > MAX_PRACTICAL_QUESTION) { return null; }
+    var point = raw.point === undefined ? "" : raw.point;
+    if (typeof point !== "string" || point.length > MAX_PRACTICAL_POINT) { return null; }
+    var at = typeof raw.gradedAt === "string" ? Date.parse(raw.gradedAt) : NaN;
+    if (!isFinite(at) || at <= 0 || at > latest) { return null; }
+    if (!Array.isArray(raw.knowledge_ids)) { return null; }
+    var ids = raw.knowledge_ids.filter(function (id, i, all) {
+      return typeof id === "string" && known(id) && all.indexOf(id) === i;
+    });
+    if (!ids.length) { return null; }
+    return { exam: raw.exam, paper: raw.paper, question: raw.question.trim(), point: point.trim(),
+      knowledge_ids: ids, gradedAt: at };
+  }
+
+  /* The file practical/weak.json -> {ok: true, items, skipped} or {ok: false, error}.
+     knownIds: the knowledge ids of this build (omitted: every id is taken). now (ms, may be omitted):
+     an item graded more than a day after it is skipped, since it would keep its questions weak for
+     good. Items that cannot be used (a broken field, or none of their knowledge ids in this build)
+     are skipped and counted. */
+  function validatePracticalWeak(data, knownIds, now) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) { return { ok: false, error: "中身がオブジェクトではない" }; }
+    if (data.format !== PRACTICAL_FORMAT) { return { ok: false, error: "形式（format）が " + PRACTICAL_FORMAT + " ではない" }; }
+    if (data.version !== PRACTICAL_VERSION) { return { ok: false, error: "版（version）が " + PRACTICAL_VERSION + " ではない" }; }
+    if (!Array.isArray(data.items)) { return { ok: false, error: "items が配列ではない" }; }
+    if (data.items.length > MAX_PRACTICAL_ITEMS) { return { ok: false, error: "苦手が " + MAX_PRACTICAL_ITEMS + " 件を超える" }; }
+    var set = null;
+    if (knownIds) {
+      set = Object.create(null);
+      knownIds.forEach(function (id) { set[id] = true; });
+    }
+    var known = function (id) { return !set || set[id] === true; };
+    var latest = typeof now === "number" && isFinite(now) ? Math.min(now + FUTURE_SLACK_MS, MAX_TIME_MS) : MAX_TIME_MS;
+    var items = [];
+    data.items.forEach(function (raw) {
+      var item = practicalItem(raw, known, latest);
+      if (item) { items.push(item); }
+    });
+    return { ok: true, items: items, skipped: data.items.length - items.length };
+  }
+
+  /* {knowledgeId: the latest grading time (ms) of the practical weak items naming it} */
+  function practicalSinceMap(items) {
     var out = Object.create(null);
-    questions.forEach(function (q) { out[q.id] = questionStatus(grouped[q.id] || []); });
+    (items || []).forEach(function (item) {
+      item.knowledge_ids.forEach(function (id) {
+        if (!out[id] || out[id] < item.gradedAt) { out[id] = item.gradedAt; }
+      });
+    });
+    return out;
+  }
+
+  /* The latest grading time among the question's knowledge ids, or 0. */
+  function practicalSince(question, sinceMap) {
+    var latest = 0;
+    question.knowledge_ids.forEach(function (id) {
+      if (sinceMap[id] && sinceMap[id] > latest) { latest = sinceMap[id]; }
+    });
+    return latest;
+  }
+
+  /* A question tied to a practical weak point stays weak until it is answered right after the
+     grading; then its usual status comes back. */
+  function withPractical(status, records, since) {
+    if (!since) { return status; }
+    var fixed = records.some(function (r) { return r.correct === true && r.answeredAt > since; });
+    return fixed ? status : "weak";
+  }
+
+  /* questions: [{id, knowledge_ids}] -> {id: status} for every question (answers to unknown
+     questions are ignored). practical: the cleaned practical weak items (may be omitted). */
+  function statusMap(questions, records, practical) {
+    var grouped = groupByQuestion(records);
+    var since = practicalSinceMap(practical);
+    var out = Object.create(null);
+    questions.forEach(function (q) {
+      var mine = grouped[q.id] || [];
+      out[q.id] = withPractical(questionStatus(mine), mine, practicalSince(q, since));
+    });
     return out;
   }
 
@@ -509,13 +597,15 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   function groupOfId(id) { return String(id).split("-")[0]; }
 
   /* Per area (a question counts in every area of its knowledge_ids):
-     {total, answered, correct, weak, mastered, fresh}. answered counts answers (not questions). */
-  function summarizeByArea(questions, records) {
+     {total, answered, correct, weak, mastered, fresh}. answered counts answers (not questions).
+     practical: as in statusMap. */
+  function summarizeByArea(questions, records, practical) {
     var grouped = groupByQuestion(records);
+    var since = practicalSinceMap(practical);
     var out = Object.create(null);
     questions.forEach(function (q) {
       var mine = grouped[q.id] || [];
-      var status = questionStatus(mine);
+      var status = withPractical(questionStatus(mine), mine, practicalSince(q, since));
       var seen = Object.create(null);
       q.knowledge_ids.forEach(function (kid) {
         var area = groupOfId(kid);
@@ -868,6 +958,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     mulberry32: mulberry32, shuffled: shuffled, selfScore: selfScore, isFullScore: isFullScore,
     normalizeQuery: normalizeQuery, matchesQuery: matchesQuery, canonUnit: canonUnit,
     questionStatus: questionStatus, statusMap: statusMap, filterByMode: filterByMode, orderForMode: orderForMode,
+    validatePracticalWeak: validatePracticalWeak, PRACTICAL_FORMAT: PRACTICAL_FORMAT,
     summarizeByArea: summarizeByArea, validateHistory: validateHistory, mergeRecords: mergeRecords,
     exportHistory: exportHistory, MAX_HISTORY_RECORDS: MAX_HISTORY_RECORDS, SELECT_MODES: SELECT_MODES, HISTORY_VERSION: HISTORY_VERSION,
     analyzeExamAnswer: analyzeExamAnswer, summarizeExamWeakness: summarizeExamWeakness, countExamKinds: countExamKinds,
@@ -1137,7 +1228,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   W.history = {
     load: load, add: add, merge: merge, clear: clear,
     all: function () { return records.slice(); },
-    statuses: function () { return W.pure.statusMap(W.data.questions, records); },
+    /* with the weak points found in the practical exam (practical.js), when there are any */
+    statuses: function () { return W.pure.statusMap(W.data.questions, records, W.practical ? W.practical.items() : []); },
     problem: function () { return problem; }
   };
 
@@ -1261,7 +1353,9 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
    records/<device>.json, a few seconds later, so that answers in a row are sent once.
    What could not be sent (no signal, for instance) is sent again when the app is opened, when it
    comes back to the screen, when the signal comes back, and every 5 minutes while it is open;
-   nothing is sent when everything has been sent. A closed page cannot send anything. */
+   nothing is sent when everything has been sent. A closed page cannot send anything.
+   With the same settings, practical.js reads practical/weak.json (the weak points found in the
+   practical exam) through readFile. */
 (function () {
   "use strict";
   var W = window.WSE = window.WSE || {};
@@ -1272,6 +1366,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   var DELAY_MS = 3000;
   var RETRY_MS = 5 * 60 * 1000;
   var OPEN_DELAY_MS = 2000;
+  var MAX_READ_BYTES = 1024 * 1024;
   /* owner: a GitHub account name; repository: letters, digits, "_", ".", "-", but not "." or ".." alone */
   var REPO = /^[A-Za-z0-9-]{1,39}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/;
   var DEVICE = /^[a-z0-9-]{1,32}$/;
@@ -1320,10 +1415,11 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return btoa(out);
   }
 
-  function request(c, method, body) {
+  /* path: a file of the repository, as a list of names (each is encoded). */
+  function request(c, path, method, body) {
     var names = c.repo.split("/");
     var url = API + "/repos/" + encodeURIComponent(names[0]) + "/" + encodeURIComponent(names[1]) +
-      "/contents/records/" + encodeURIComponent(c.device) + ".json";
+      "/contents/" + path.map(encodeURIComponent).join("/");
     return fetch(url, {
       method: method, cache: "no-store",
       headers: { "Authorization": "Bearer " + c.token, "Accept": "application/vnd.github+json",
@@ -1339,9 +1435,41 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return "GitHub が受け付けなかった（" + code + "）。";
   }
 
+  function recordsPath(c) { return ["records", c.device + ".json"]; }
+
+  function fromBase64(text) {
+    try {
+      var binary = atob(String(text).replace(/\s+/g, ""));
+      var bytes = new Uint8Array(binary.length);
+      for (var i = 0; i < binary.length; i += 1) { bytes[i] = binary.charCodeAt(i); }
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch (e) {
+      throw new Error("ファイルの中身が壊れている（base64・UTF-8 として読めない）。");
+    }
+  }
+
+  /* Reads a text file of the repository with the saved settings (path: a list of names).
+     -> a promise of {text}, or {missing: true} when there is no such file; rejects with an Error
+     whose message is for the screen when it is in Japanese. */
+  function readFile(path) {
+    var c = config();
+    if (!c) { return Promise.reject(new Error("送り先を、まだ入れていない。")); }
+    return request(c, path, "GET").then(function (res) {
+      if (res.status === 404) { return { missing: true }; }
+      if (res.status === 403) { throw new Error("鍵に、このリポジトリを読む権限が無い（403）。"); }
+      if (!res.ok) { throw new Error(reason(res.status)); }
+      return res.json().then(function (file) {
+        if (!file || file.encoding !== "base64" || typeof file.content !== "string" || !(file.size <= MAX_READ_BYTES)) {
+          throw new Error("ファイルを読めなかった（大きすぎるか、形が違う）。");
+        }
+        return { text: fromBase64(file.content) };
+      });
+    });
+  }
+
   /* The sha of the file now in the repository, or null when there is none yet. */
   function currentSha(c) {
-    return request(c, "GET").then(function (res) {
+    return request(c, recordsPath(c), "GET").then(function (res) {
       if (res.status === 404) { return null; }
       if (!res.ok) { throw new Error(reason(res.status)); }
       return res.json().then(function (file) { return file.sha || null; });
@@ -1352,7 +1480,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return currentSha(c).then(function (sha) {
       var body = { message: "records: " + c.device + " " + new Date().toISOString(), content: content };
       if (sha) { body.sha = sha; }
-      return request(c, "PUT", body);
+      return request(c, recordsPath(c), "PUT", body);
     }).then(function (res) {
       if ((res.status === 409 || res.status === 422) && !retried) { return put(c, content, true); }
       if (!res.ok) { throw new Error(reason(res.status)); }
@@ -1454,12 +1582,16 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       saved = next;
       token.input.value = "";
       show("送っている。");
-      sendNow().then(function (r) { show(r.ok ? statusText() : "送れなかった: " + r.message); });
+      sendNow().then(function (r) {
+        show(r.ok ? statusText() : "送れなかった: " + r.message);
+        if (W.practical) { W.practical.pull(true); }
+      });
     } } });
     var clearButton = el("button", { class: "btn secondary", type: "button", text: "送り先を消す（送らなくする）", on: { click: function () {
       var s = storage();
       try { if (s) { s.removeItem(KEY); s.removeItem(STATUS_KEY); } } catch (e) { /* nothing to remove */ }
       repo.input.value = ""; token.input.value = ""; saved = {};
+      if (W.practical) { W.practical.forget(); }
       show(statusText());
     } } });
     return el("div", {}, [
@@ -1471,7 +1603,206 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     ]);
   }
 
-  W.sync = { schedule: schedule, sendNow: sendNow, settingsSection: settingsSection, problemOf: problemOf };
+  W.sync = { schedule: schedule, sendNow: sendNow, settingsSection: settingsSection, problemOf: problemOf,
+    readFile: readFile, configured: function () { return Boolean(config()); }, dateText: dateText };
+  watch();
+})();
+/* Weak points found by checking the owner's practical-exam answers (実技), so that "苦手だけ" and
+   "未学習と苦手を優先" also give the questions of those knowledge items. The author writes them to
+   practical/weak.json in the private records repository (personal data: never in this repository,
+   never in the HTML). The app reads that file with the settings of the records destination
+   (sync.js): when it is opened, when it comes back to the screen (at most once in 10 minutes),
+   when the settings are saved and from the button in the settings. What was read is kept in
+   localStorage (wse.practical.v1), so it also works without signal. A question tied to one of
+   these knowledge items is weak until it is answered right after the grading (pure.js). */
+(function () {
+  "use strict";
+  var W = window.WSE = window.WSE || {};
+  var el = W.dom.el;
+  var KEY = "wse.practical.v1";
+  var PATH = ["practical", "weak.json"];
+  var OPEN_DELAY_MS = 2500;
+  var REFRESH_MS = 10 * 60 * 1000;
+  var pulling = null;
+  var lastTry = 0;
+  /* Raised when the destination is removed or saved again: a read started before is then dropped. */
+  var generation = 0;
+  var cache = null;  /* {text, items}: the items of the stored text, checked once */
+
+  function storage() {
+    try { return window.localStorage; } catch (e) { return null; }
+  }
+
+  function storedText() {
+    var s = storage();
+    try { return s ? s.getItem(KEY) : null; } catch (e) { return null; }
+  }
+
+  function readState() {
+    try { return JSON.parse(storedText() || "null") || {}; } catch (e) { return {}; }
+  }
+
+  function writeState(value) {
+    var s = storage();
+    try { if (s) { s.setItem(KEY, JSON.stringify(value)); return true; } } catch (e) { /* reported by the caller */ }
+    return false;
+  }
+
+  function knownIds() { return W.data.knowledge.map(function (k) { return k.id; }); }
+
+  /* The usable weak items (cleaned); empty when nothing has been read. */
+  function items() {
+    var text = storedText();
+    if (cache && cache.text === text) { return cache.items; }
+    var list = [];
+    try {
+      var state = JSON.parse(text || "null");
+      if (state && state.file) {
+        var checked = W.pure.validatePracticalWeak(state.file, knownIds(), Date.now());
+        if (checked.ok) { list = checked.items; }
+      }
+    } catch (e) { list = []; }
+    cache = { text: text, items: list };
+    return list;
+  }
+
+  function screenMessage(error) {
+    var m = error && error.message;
+    return m && /[^\x00-\x7f]/.test(m) ? m : "通信できなかった（次に開いたときに、読み直す）。";
+  }
+
+  /* The file read, checked: the data to keep, or throws an Error with a message for the screen. */
+  function fileOf(got) {
+    if (got.missing) { return { format: W.pure.PRACTICAL_FORMAT, version: 1, items: [] }; }
+    var data;
+    try { data = JSON.parse(got.text); } catch (e) { throw new Error("実技の苦手のファイルを、JSON として読めない。"); }
+    var checked = W.pure.validatePracticalWeak(data, knownIds(), Date.now());
+    if (!checked.ok) { throw new Error("実技の苦手のファイルを読まなかった: " + checked.error + "。"); }
+    return data;
+  }
+
+  /* Reads the file now. fresh: the destination was just saved, so a read already going on (with the
+     settings of before) is dropped and a new one starts. -> a promise of {ok, message}. */
+  function pull(fresh) {
+    if (!W.sync.configured()) { return Promise.resolve({ ok: false, message: "送り先を入れていないので、実技の苦手は読まない。" }); }
+    if (fresh) { generation += 1; pulling = null; }
+    if (pulling) { return pulling; }
+    lastTry = Date.now();
+    var mine = generation;
+    var dropped = { ok: false, message: "送り先が変わったので、読んだ中身を捨てた。" };
+    var before = JSON.stringify(items());
+    var current = W.sync.readFile(PATH).then(function (got) {
+      if (mine !== generation) { return dropped; }
+      /* GitHub also answers 404 when the key cannot see the repository: keep what was read before. */
+      if (got.missing && items().length) {
+        throw new Error("実技の苦手のファイルが見つからなかった（404）。鍵とリポジトリを確かめる。前に読んだ苦手を使い続ける。");
+      }
+      if (!writeState({ file: fileOf(got), readAt: Date.now(), error: "" })) {
+        throw new Error("この端末では、実技の苦手を保存できない。");
+      }
+      return { ok: true, message: "実技の苦手を読んだ（" + items().length + " 件）。" };
+    }).catch(function (error) {
+      if (mine !== generation) { return dropped; }
+      var message = screenMessage(error);
+      writeState(Object.assign({}, readState(), { error: message, failedAt: Date.now() }));
+      return { ok: false, message: message };
+    }).then(function (result) {
+      if (pulling === current) { pulling = null; }
+      if (mine !== generation) { return result; }
+      var line = document.getElementById("practical-status");  /* the settings screen, when it is open */
+      if (line) { line.textContent = statusText(); }
+      /* The records screen shows the weak points: draw it again when they changed. */
+      if (JSON.stringify(items()) !== before && /^#\/h(\?|$)/.test(location.hash) && W.render) { W.render(); }
+      return result;
+    });
+    pulling = current;
+    return current;
+  }
+
+  function forget() {
+    generation += 1;
+    pulling = null;
+    var s = storage();
+    try { if (s) { s.removeItem(KEY); } } catch (e) { /* nothing to remove */ }
+    cache = null;
+  }
+
+  function statusText() {
+    var state = readState();
+    var parts = [];
+    if (state.readAt) {
+      parts.push("実技の苦手: " + items().length + " 件（最後に読んだ日時: " + W.sync.dateText(state.readAt) + "）");
+    } else {
+      parts.push(W.sync.configured() ? "実技の苦手は、まだ読んでいない。" : "実技の苦手は、送り先を入れると読む。");
+    }
+    if (state.error && (!state.readAt || state.failedAt > state.readAt)) { parts.push("読めなかった: " + state.error); }
+    return parts.join("　");
+  }
+
+  /* The part of the settings screen. */
+  function settingsSection() {
+    var line = el("p", { class: "lead", id: "practical-status", role: "status", text: statusText() });
+    var button = el("button", { class: "btn secondary", type: "button", text: "実技の苦手を読み直す", on: { click: function () {
+      line.textContent = "読んでいる。";
+      pull().then(function (r) { if (!r.ok && !W.sync.configured()) { line.textContent = r.message; } });
+    } } });
+    return el("div", {}, [
+      el("h2", { text: "実技の苦手" }),
+      el("p", { class: "lead", text: "実技の答案を照らし合わせて見つかった苦手を、上の送り先のリポジトリ（practical/weak.json）から読む。その知識の問題は、照らし合わせた後に正解するまで「苦手」として出る。" }),
+      line,
+      el("div", { class: "actions" }, button)
+    ]);
+  }
+
+  function itemTitle(item) {
+    return "第" + item.exam + "回 実技" + item.paper + " " + item.question;
+  }
+
+  function knowledgeLinks(ids) {
+    return el("span", { class: "sub" }, ids.map(function (id, i) {
+      var k = W.data.find(id);
+      return el("span", {}, [i ? "　" : "", el("a", { href: "#/i/" + id, text: k ? id + " " + k.topic : id })]);
+    }));
+  }
+
+  function itemRow(item, statuses) {
+    var linked = W.data.questions.filter(function (q) {
+      return q.knowledge_ids.some(function (id) { return item.knowledge_ids.indexOf(id) >= 0; });
+    });
+    var weak = linked.filter(function (q) { return statuses[q.id] === "weak"; });
+    var state = !linked.length ? "この知識の問題は、まだ無い。"
+      : weak.length ? "この知識の問題 " + linked.length + " 問のうち、苦手 " + weak.length + " 問。"
+        : "この知識の問題 " + linked.length + " 問は、照らし合わせた後に全部正解した。";
+    return el("li", { "data-practical": itemTitle(item) }, el("span", { class: "row" }, [
+      el("span", { class: "row-title", text: itemTitle(item) }),
+      item.point ? el("span", { class: "snippet", text: item.point }) : null,
+      knowledgeLinks(item.knowledge_ids),
+      el("span", { class: "sub", text: state + "（照らし合わせた日時: " + W.sync.dateText(item.gradedAt) + "）" }),
+      weak.length ? el("button", { class: "btn secondary", type: "button", text: "この苦手の問題を解く（" + weak.length + " 問）",
+        on: { click: function () { W.quiz.startWith(weak); } } }) : null
+    ]));
+  }
+
+  /* The part of the records screen. */
+  function recordsSection(statuses) {
+    var list = items().slice().sort(function (a, b) { return b.gradedAt - a.gradedAt; });
+    var kids = [el("h2", { text: "実技で見つかった苦手（" + list.length + " 件）" })];
+    if (!list.length) {
+      kids.push(el("p", { class: "lead", text: "まだない。実技の答案を照らし合わせると、設定の「実技の苦手」から読んで、ここに出る。" }));
+    } else {
+      kids.push(el("ul", { class: "rows" }, list.map(function (item) { return itemRow(item, statuses); })));
+    }
+    return el("div", {}, kids);
+  }
+
+  function watch() {
+    setTimeout(function () { if (W.sync.configured()) { pull(); } }, OPEN_DELAY_MS);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible" && W.sync.configured() && Date.now() - lastTry > REFRESH_MS) { pull(); }
+    });
+  }
+
+  W.practical = { items: items, pull: pull, forget: forget, settingsSection: settingsSection, recordsSection: recordsSection };
   watch();
 })();
 /* Knowledge screens: subjects -> fields -> item list -> item. */
@@ -2163,7 +2494,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     if (args[0] === "run") { runView(app); } else { session = null; setupView(query || {}, app); }
   };
 })();
-/* Records screen (#/h): per-area numbers, weak questions to retry, export / import / erase. */
+/* Records screen (#/h): per-area numbers, weak questions to retry, the weak points found in the
+   practical exam (practical.js), export / import / erase. */
 (function () {
   "use strict";
   var W = window.WSE = window.WSE || {};
@@ -2193,7 +2525,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   }
 
   function areaList(records) {
-    var stats = W.pure.summarizeByArea(W.data.questions, records);
+    var stats = W.pure.summarizeByArea(W.data.questions, records, W.practical ? W.practical.items() : []);
     var rows = W.areas.AREAS.filter(function (a) { return stats[a.id]; }).map(function (a) {
       var s = stats[a.id];
       return el("li", {}, el("span", { class: "row" }, [
@@ -2214,7 +2546,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var weak = W.data.questions.filter(function (q) { return statuses[q.id] === "weak"; });
     app.appendChild(el("h2", { text: "苦手の問題（" + weak.length + " 問）" }));
     if (!weak.length) {
-      app.appendChild(el("p", { class: "lead", text: "苦手の問題は、ない。最後の答えが誤り、または 3 回以上答えて正答が半分未満の問題が、ここに出る。" }));
+      app.appendChild(el("p", { class: "lead", text: "苦手の問題は、ない。最後の答えが誤り、または 3 回以上答えて正答が半分未満の問題と、実技で見つかった苦手の知識の問題が、ここに出る。" }));
       return;
     }
     app.appendChild(el("div", { class: "actions" }, el("button", { class: "btn block", type: "button",
@@ -2336,6 +2668,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     app.appendChild(el("h2", { text: "分野ごと" }));
     app.appendChild(areaList(records));
     weakSection(app, statuses);
+    if (W.practical) { app.appendChild(W.practical.recordsSection(statuses)); }
     transferSection(app);
   };
 })();
@@ -2942,6 +3275,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     app.appendChild(el("h1", { text: "設定" }));
     app.appendChild(el("div", { class: "form-grid" }, hideAreasSetting()));
     app.appendChild(W.sync.settingsSection());
+    app.appendChild(W.practical.settingsSection());
     app.appendChild(el("h2", { text: "このファイルについて" }));
     var lines = ["知識 " + meta.knowledge_count + " 項目、問題 " + meta.question_count + " 問。",
       meta.generated_at ? "作った日時: " + meta.generated_at : "作った日時: 記録していない。"];
