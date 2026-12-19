@@ -594,6 +594,38 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return shuffled(first, rng).concat(shuffled(rest, rng));
   }
 
+  /* Past-exam keys -> {knowledge id: how many exam questions use it}. A question (exam, subject,
+     number) counts once for an id, however many of its parts use the id. */
+  function examCountsByKnowledge(examKeys) {
+    var out = Object.create(null);
+    (examKeys || []).forEach(function (key) {
+      var ids = Object.create(null);
+      (key.parts || []).forEach(function (p) { (p.knowledge_ids || []).forEach(function (id) { ids[id] = true; }); });
+      Object.keys(ids).forEach(function (id) { out[id] = (out[id] || 0) + 1; });
+    });
+    return out;
+  }
+
+  /* A question's past-exam count is that of its main knowledge (the first of knowledge_ids). */
+  function examCountOf(question, counts) { return counts[question.knowledge_ids[0]] || 0; }
+
+  /* exam: "seen" (main knowledge used by a past exam) | "multi" (by 2 or more) | anything else (all). */
+  var EXAM_MINIMUM = { seen: 1, multi: 2 };
+  function filterByExam(questions, counts, exam) {
+    var min = EXAM_MINIMUM[exam] || 0;
+    return questions.filter(function (q) { return examCountOf(q, counts) >= min; });
+  }
+
+  /* Most frequent in past exams first; equal counts keep the given order (shuffle before).
+     With isFirst, the questions it accepts come before the others, each part ordered this way.
+     The input is not changed. */
+  function orderByExamCount(questions, counts, isFirst) {
+    return questions.map(function (q, i) {
+      return { q: q, i: i, n: examCountOf(q, counts), g: isFirst && !isFirst(q) ? 1 : 0 };
+    }).sort(function (a, b) { return a.g - b.g || b.n - a.n || a.i - b.i; })
+      .map(function (x) { return x.q; });
+  }
+
   function groupOfId(id) { return String(id).split("-")[0]; }
 
   /* Per area (a question counts in every area of its knowledge_ids):
@@ -958,6 +990,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     mulberry32: mulberry32, shuffled: shuffled, selfScore: selfScore, isFullScore: isFullScore,
     normalizeQuery: normalizeQuery, matchesQuery: matchesQuery, canonUnit: canonUnit,
     questionStatus: questionStatus, statusMap: statusMap, filterByMode: filterByMode, orderForMode: orderForMode,
+    examCountsByKnowledge: examCountsByKnowledge, filterByExam: filterByExam, orderByExamCount: orderByExamCount,
     validatePracticalWeak: validatePracticalWeak, PRACTICAL_FORMAT: PRACTICAL_FORMAT,
     summarizeByArea: summarizeByArea, validateHistory: validateHistory, mergeRecords: mergeRecords,
     exportHistory: exportHistory, MAX_HISTORY_RECORDS: MAX_HISTORY_RECORDS, SELECT_MODES: SELECT_MODES, HISTORY_VERSION: HISTORY_VERSION,
@@ -2323,14 +2356,23 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   var el = dom.el;
   var COUNTS = ["5", "10", "20", "all"];
   var session = null;
-  var lastFilter = { subject: "", area: "", difficulty: "", type: "", mode: "all", count: "10" };
+  var lastFilter = { subject: "", area: "", difficulty: "", type: "", mode: "all", exam: "", order: "random", count: "10" };
   var MODES = [["all", "すべて"], ["new", "未学習だけ"], ["weak", "苦手（間違えた問題）だけ"], ["prefer", "未学習と苦手を優先"]];
+  var EXAMS = [["", "すべて"], ["seen", "過去問に出た要点だけ"], ["multi", "過去問に2回以上出た要点だけ"]];
+  var ORDERS = [["random", "ランダム"], ["frequent", "過去問に出た回数が多い順"]];
+  var examCounts = null;
   var MODE_EMPTY = {
     "new": "この範囲に、未学習の問題はない。範囲を変える。",
     "weak": "この範囲に、苦手の問題はない。範囲を変えるか、先に問題に答えて記録をためる。"
   };
 
   function groupOf(id) { return id.split("-")[0]; }
+
+  /* knowledge id -> how many past-exam questions (data/exam_keys) use it; computed once. */
+  function counts() {
+    if (!examCounts) { examCounts = W.pure.examCountsByKnowledge(W.data.examKeys); }
+    return examCounts;
+  }
 
   function inScope(q, f) {
     var groups = q.knowledge_ids.map(groupOf);
@@ -2341,7 +2383,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 
   function pool(f) {
     var inRange = W.data.questions.filter(function (q) { return inScope(q, f); });
-    return W.pure.filterByMode(inRange, W.history.statuses(), f.mode);
+    return W.pure.filterByExam(W.pure.filterByMode(inRange, W.history.statuses(), f.mode), counts(), f.exam);
   }
 
   function newSeed(query) {
@@ -2354,7 +2396,13 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 
   function startSession(filter, seed) {
     var rng = W.pure.mulberry32(seed);
-    var queue = W.pure.orderForMode(pool(filter), W.history.statuses(), filter.mode, rng);
+    var statuses = W.history.statuses();
+    var queue = W.pure.orderForMode(pool(filter), statuses, filter.mode, rng);
+    if (filter.order === "frequent") {
+      var isFirst = filter.mode === "prefer"
+        ? function (q) { return statuses[q.id] === "new" || statuses[q.id] === "weak"; } : null;
+      queue = W.pure.orderByExamCount(queue, counts(), isFirst);
+    }
     if (filter.count !== "all") { queue = queue.slice(0, parseInt(filter.count, 10)); }
     begin(queue, filter, rng, false);
   }
@@ -2410,10 +2458,11 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var info = el("p", { class: "lead", "aria-live": "polite" });
     var start = el("button", { class: "btn block", type: "button", text: "始める" });
     function paint() {
-      var n = pool(lastFilter).length;
+      var list = pool(lastFilter);
+      var n = list.length;
       var st = W.history.statuses();
       var first = lastFilter.mode === "prefer"
-        ? W.data.questions.filter(function (q) { return inScope(q, lastFilter) && (st[q.id] === "new" || st[q.id] === "weak"); }).length : 0;
+        ? list.filter(function (q) { return st[q.id] === "new" || st[q.id] === "weak"; }).length : 0;
       info.textContent = "当てはまる問題: " + n + " 問" +
         (lastFilter.mode === "prefer" ? "（先に出す、未学習・苦手: " + first + " 問）" : "") +
         (n === 0 && MODE_EMPTY[lastFilter.mode] ? "　" + MODE_EMPTY[lastFilter.mode] : "");
@@ -2430,11 +2479,15 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       form.appendChild(select("難易度", [["", "すべて"]].concat(Object.keys(W.areas.DIFFICULTY).map(function (k) { return [k, W.areas.DIFFICULTY[k]]; })), lastFilter.difficulty, set("difficulty")));
       form.appendChild(select("形式", [["", "すべて"]].concat(Object.keys(W.areas.TYPES).map(function (k) { return [k, W.areas.TYPES[k]]; })), lastFilter.type, set("type")));
       form.appendChild(select("出題の対象", MODES, lastFilter.mode, set("mode")));
+      form.appendChild(select("過去問", EXAMS, lastFilter.exam, set("exam")));
+      form.appendChild(select("並べ方", ORDERS, lastFilter.order, set("order")));
       form.appendChild(select("出題数", COUNTS.map(function (c) { return [c, c === "all" ? "すべて" : c + " 問"]; }), lastFilter.count, set("count")));
     }
     start.addEventListener("click", function () { startSession(lastFilter, newSeed(query)); });
     build(); paint();
-    app.appendChild(el("p", { class: "lead", text: "選んだ範囲から、ランダムな順で出す。" +
+    app.appendChild(el("p", { class: "lead", text: "選んだ範囲から出す。" +
+      "過去問は、問題の主な要点が、第48回と第57〜66回の学科で何問に使われたかで数える（実技の問題は、ほとんど当てはまらない）。" +
+      "「過去問に出た回数が多い順」では、回数が同じ問題の中はランダムな順になる。" +
       (W.store.get("hideAreas") ? "答えるまで、分野名と知識の項目名は、出さない。" : "") }));
     [form, info, el("div", { class: "actions" }, start)].forEach(function (n) { app.appendChild(n); });
   }
