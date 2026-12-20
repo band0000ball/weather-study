@@ -143,6 +143,9 @@ textarea.field { min-height: 120px; line-height: 1.7; resize: vertical; }
   line-height: 1.9; overflow-x: auto; overflow-wrap: normal; white-space: pre-wrap;
 }
 .formula-block { margin: 14px 0; }
+math { font-family: var(--font-math); }
+math .it { font-style: italic; }
+.formula math { font-size: 1.05em; }
 .scroll-x { overflow-x: auto; max-width: 100%; margin: 6px 0; -webkit-overflow-scrolling: touch; }
 table { border-collapse: collapse; min-width: 100%; font-size: 0.92rem; line-height: 1.6; }
 th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
@@ -311,6 +314,41 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     pushText(tokens, piece.slice(last));
   }
 
+  var SUB_BASE = /(?:^|[^A-Za-z0-9Α-Ωα-ὼ-ͯ_])([A-Za-zΑ-Ωα-ω][̀-ͯ]?(?:[A-Za-z0-9Α-Ωα-ω][̀-ͯ]?){0,3})$/;
+  var SUB_TEXT = /^(?:[A-Za-z0-9α-ω]{1,7}(?:,[A-Za-z0-9α-ω]{1,7})?(?![A-Za-z0-9_])|[぀-ヿ㐀-鿿]{1,4}(?![぀-ヿ㐀-鿿]))/;
+  var PATH_CHARS = /[A-Za-z0-9_.\/:-]/;
+
+  /* The run of path-like characters around index i ("cache/kn/G06/y_kori.txt"). */
+  function pathAround(s, i) {
+    var a = i;
+    var b = i;
+    while (a > 0 && PATH_CHARS.test(s[a - 1])) { a--; }
+    while (b < s.length && PATH_CHARS.test(s[b])) { b++; }
+    return s.slice(a, b);
+  }
+
+  /* Names of files and fields ("def_hr", "source_ids", "KN_RULES", "r2_fog"), not maths. */
+  function looksLikeName(base, sub) {
+    return /^[a-z]{3,}[a-z0-9]*$/.test(base) || (/^[a-z][a-z0-9]+$/.test(base) && /^[a-z][a-z0-9]{2,}$/.test(sub)) ||
+      (/^[A-Z]{2,}$/.test(base) && /^(?:[A-Z]{3,}|[\u3040-\u30ff\u3400-\u9fff]+)$/.test(sub));
+  }
+
+  /* A bare "_x" at index i: {end, text} when it follows a name of at most 4 letters (or ")", "]",
+     Σ, ∫) and is a run of at most 7 letters or digits, or of 1 to 4 Japanese characters
+     ("T_LCL", "v_max,inst", "O(n)_ij", "Δp_観測"). Web addresses, file paths, field names and
+     longer words ("table_prs") stay as text. */
+  function bareSubscript(s, i) {
+    var before = s.slice(0, i);
+    var base = SUB_BASE.exec(before);
+    if (!base && !/[)\]Σ∫∬]$/.test(before)) { return null; }
+    var m = SUB_TEXT.exec(s.slice(i + 1));
+    if (!m) { return null; }
+    var path = pathAround(s, i);
+    if (path.indexOf("://") >= 0 || (path.indexOf("/") >= 0 && (/\.[A-Za-z]{2,5}\b/.test(path) || path.split("/").length > 2))) { return null; }
+    if (base && looksLikeName(base[1], m[0])) { return null; }
+    return { end: i + 1 + m[0].length, text: m[0] };
+  }
+
   function scanSup(s, unitMode) {
     var tokens = [];
     var from = 0;
@@ -321,8 +359,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     }
     while (i < s.length) {
       var exp = s[i] === "^" ? parseExponent(s, i + 1) : null;
-      /* Subscripts only with explicit braces ("Σ_{i=1}"); a bare "p_s" stays as text. */
-      var sub = !exp && s[i] === "_" && s[i + 1] === "{" ? parseGroup(s, i + 1) : null;
+      /* "Σ_{i=1}", or (not in units) a bare "p_s" after a short name (see bareSubscript). */
+      var sub = !exp && s[i] === "_" ? (s[i + 1] === "{" ? parseGroup(s, i + 1) : (unitMode ? null : bareSubscript(s, i))) : null;
       if (exp || sub) {
         flush(i);
         tokens.push(exp ? { k: "sup", v: showMinus(exp.text) } : { k: "sub", v: sub.text });
@@ -1086,6 +1124,477 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   W.pure.orderByRecent = orderByRecent;
   W.pure.RECENT_ANSWERS = RECENT_ANSWERS;
 })(typeof window !== "undefined" ? window : globalThis);
+/* Formulas as typed on a keyboard ("p_s (T/T_s)^{g/(RΓ)}", "∂p/∂y", "√(…)") -> a tree that dom.js
+   draws as MathML (pure; no DOM). Only the expressions and symbols of the knowledge formulas use
+   it. What it does not recognise stays as it was typed: a "/" becomes a fraction only between two
+   clear operands, and a "_" or "^" a script only with a clear argument. */
+(function (root) {
+  "use strict";
+  var W = root.WSE = root.WSE || {};
+
+  var LETTER = "A-Za-zΑ-ΡΤ-Ωα-ω";  /* Greek without Σ (a summation sign here) */
+  var MARK = "\\u0300-\\u036f";
+  var IDENT = new RegExp("^[" + LETTER + "][" + MARK + "]*(?:[" + LETTER + "0-9][" + MARK + "]*)*");
+  var SINGLE = new RegExp("^[" + LETTER + "][" + MARK + "]?$");
+  var GREEK = /[Α-Ωα-ω]/;
+  var NUMBER = /^\d+(?:\.\d+)?/;
+  var JAPANESE = /^[　-〿぀-ヿ㐀-鿿！-～｟-￯]+/;
+  var SPACES = /^\s+/;
+  var SUP_CHARS = "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺ⁿᵀᶻ";
+  var SUB_CHARS = "₀₁₂₃₄₅₆₇₈₉₋₊";
+  var PLAIN = "0123456789−+nTz";
+  var OPENERS = { "(": ")", "[": "]", "{": "}", "⟨": "⟩" };
+  var BIG = { "∫": true, "∬": true, "Σ": true };
+  var FUNCS = ["exp", "ln", "log", "sin", "cos", "tan", "max", "min"];
+  var UNITS = ["kg", "km", "m", "s", "N", "Pa", "hPa", "J", "K", "W"];
+  var NOT_DIFFERENTIAL = { dBZ: true, dec: true };
+  var PRODUCTS = { hc: true, lE: true, kT: true };
+  /* Identifiers written without "_" whose tail is a subscript in the textbooks. Each was read in
+     data/knowledge (Rd = R_d, Γm = Γ_m, T̄v = T̄_v ...). Any other run of letters stays together. */
+  var SUBSCRIPTED = [
+    "Rd", "Rv", "Cp", "Cpd", "Cv", "cp", "Lv", "Ls", "Tv", "T̄v", "Td", "Tw", "Te", "Tg", "Ts", "Ta",
+    "Γd", "Γm", "θe", "θv", "ζa", "ζg", "ρv", "ρw", "ωa", "φm", "es", "qs", "rs", "pd", "pL", "pU", "pA", "pB",
+    "ZL", "ZU", "λmax", "Vg", "Vgr", "Va", "Vs", "ug", "ur", "ws", "Rn", "Rc", "Pc", "Px", "Sf",
+    "Fc", "Fs", "Ft", "Fd", "Fx", "Fy", "Nx", "Ny", "Hs", "Hw", "Bλ", "σe", "σp", "σc", "σr", "σs"
+  ];
+
+  function node(t, extra) { return Object.assign({ t: t }, extra); }
+  function mi(v) { return node("mi", { v: v }); }
+  function mo(v) { return node("mo", { v: v }); }
+  function row(c) { return c.length === 1 ? c[0] : node("row", { c: c }); }
+  function atomRow(c) { return node("row", { c: c, atom: true }); }
+
+  /* ---------- lexing ---------- */
+
+  function runOf(s, chars) {
+    var n = 0;
+    while (n < s.length && chars.indexOf(s[n]) >= 0) { n++; }
+    return s.slice(0, n);
+  }
+
+  function lex(s) {
+    var out = [];
+    var i = 0;
+    while (i < s.length) {
+      var rest = s.slice(i);
+      var m;
+      var kind;
+      if ((m = SPACES.exec(rest))) { kind = "ws"; }
+      else if ((m = IDENT.exec(rest))) { kind = "id"; }
+      else if ((m = NUMBER.exec(rest))) { kind = "num"; }
+      else if ((m = JAPANESE.exec(rest))) { kind = "jp"; }
+      else if (runOf(rest, SUP_CHARS)) { m = [runOf(rest, SUP_CHARS)]; kind = "usup"; }
+      else if (runOf(rest, SUB_CHARS)) { m = [runOf(rest, SUB_CHARS)]; kind = "usub"; }
+      else { m = [String.fromCodePoint(rest.codePointAt(0))]; kind = "op"; }
+      out.push({ k: kind, v: m[0] });
+      i += m[0].length;
+    }
+    return out;
+  }
+
+  function plainScript(text) {
+    var chars = SUP_CHARS.indexOf(text[0]) >= 0 ? SUP_CHARS : SUB_CHARS;
+    return text.split("").map(function (c) { return PLAIN[chars.indexOf(c)]; }).join("");
+  }
+
+  /* ---------- identifiers ---------- */
+
+  function letterNode(text) {
+    /* a letter with an overline ("T̄", "x̄") is drawn as an accent over the letter */
+    if (text.length === 2 && (text[1] === "̄" || text[1] === "̅")) {
+      return node("over", { b: mi(text[0]) });
+    }
+    return mi(text);
+  }
+
+  function baseLength(text) { return text.length > 1 && /[̀-ͯ]/.test(text[1]) ? 2 : 1; }
+
+  /* "Rd" -> R_d, "T850" -> T_850, "θe0" -> θ_e0; null when the identifier is not one of these. */
+  function subscripted(text) {
+    var digits = /^(.*?)(\d+)$/.exec(text);
+    var head = digits ? digits[1] : text;
+    var tail = digits ? digits[2] : "";
+    if (SUBSCRIPTED.indexOf(head) >= 0) {
+      var n = baseLength(head);
+      var sub = head.slice(n) + tail;
+      return node("sub", { b: letterNode(head.slice(0, n)), s: sub.length === 1 ? mi(sub) : node("mi", { v: sub, upright: false }), atom: true });
+    }
+    if (tail && head && SINGLE.test(head)) { return node("sub", { b: letterNode(head), s: node("mn", { v: tail }), atom: true }); }
+    return null;
+  }
+
+  function fn(name) { return node("mi", { v: name, fn: true }); }
+
+  /* A run of letters that is a product ("πR", "σTe", "hc") -> one node per factor. */
+  function product(text) {
+    if (!text) { return []; }
+    if (SINGLE.test(text)) { return [letterNode(text)]; }
+    var sub = subscripted(text);
+    if (sub) { return [sub]; }
+    var n = baseLength(text);
+    var digits = /^\d+/.exec(text.slice(n));
+    if (digits) { return [node("sub", { b: letterNode(text.slice(0, n)), s: node("mn", { v: digits[0] }) })].concat(product(text.slice(n + digits[0].length))); }
+    return [letterNode(text.slice(0, n))].concat(product(text.slice(n)));
+  }
+
+  /* One identifier as typed -> a list of nodes. */
+  function identifier(text) {
+    var inner = text.search(/.Δ/);
+    if (inner >= 0) { return identifier(text.slice(0, inner + 1)).concat(identifier(text.slice(inner + 1))); }
+    if (text === "log10") { return [node("sub", { b: fn("log"), s: node("mn", { v: "10" }), fn: true })]; }
+    if (FUNCS.indexOf(text) >= 0) { return [fn(text)]; }
+    for (var f = 0; f < FUNCS.length; f++) {
+      var tail = text.slice(FUNCS[f].length);
+      if (text.indexOf(FUNCS[f]) === 0 && tail && /^[0-9Α-Ωα-ω]/.test(tail)) {
+        return [fn(FUNCS[f])].concat(/^\d/.test(tail) ? numberThen(tail) : identifier(tail));
+      }
+    }
+    if (SINGLE.test(text)) { return [letterNode(text)]; }
+    var sub = subscripted(text);
+    if (sub) { return [sub]; }
+    var prefix = /^([dδΔ])(.+)$/.exec(text);
+    if (prefix && !NOT_DIFFERENTIAL[text] && (SINGLE.test(prefix[2]) || subscripted(prefix[2]))) {
+      var lead = prefix[1] === "d" ? mi("d") : node("mi", { v: prefix[1], normal: true });
+      return [atomRow([lead].concat(identifier(prefix[2])))];
+    }
+    if (PRODUCTS[text] || GREEK.test(text)) {
+      var factors = product(text);
+      return factors.length > 1 ? [node("row", { c: factors, atom: true, product: true })] : factors;
+    }
+    return [mi(text)];
+  }
+
+  function numberThen(text) {
+    var num = /^\d+/.exec(text)[0];
+    return [node("mn", { v: num })].concat(text.length > num.length ? identifier(text.slice(num.length)) : []);
+  }
+
+  /* ---------- parsing ---------- */
+
+  function isAtom(n) {
+    return Boolean(n) && (n.t === "mi" || n.t === "mn" || n.t === "fence" || n.t === "sub" || n.t === "sup" ||
+      n.t === "subsup" || n.t === "frac" || n.t === "sqrt" || n.t === "over" || n.atom === true);
+  }
+
+  /* "θe*": a star right after a name, not followed by another factor ("a*b" stays a product). */
+  function starred(prev, next) {
+    var name = Boolean(prev) && (prev.t === "mi" || prev.t === "sub" || prev.t === "over" || prev.product === true);
+    return name && !(next && (next.k === "id" || next.k === "num"));
+  }
+
+  function scriptable(n) { return isAtom(n) || (Boolean(n) && n.t === "mo" && (BIG[n.v] || n.v === "∂")); }
+
+  /* A name that takes "(…)" right after it as its argument: "es(T)", "p(z)", "MSE(n)". */
+  function takesArgument(n) {
+    return Boolean(n) && (n.t === "mi" || n.t === "sub" || n.t === "sup" || n.t === "over" || (n.atom && n.app));
+  }
+
+  /* "∂/∂p[…]": the p belongs to ∂, so the bracket is not its argument. */
+  function afterDifferential(items) {
+    var before = items[items.length - 2];
+    return Boolean(before) && before.t === "mo" && (before.v === "∂" || before.v === "∇");
+  }
+
+  function matching(lexemes, at, to) {
+    var open = lexemes[at].v;
+    var close = OPENERS[open];
+    var depth = 0;
+    for (var j = at; j < to; j++) {
+      if (lexemes[j].k !== "op") { continue; }
+      if (lexemes[j].v === open) { depth++; }
+      else if (lexemes[j].v === close) { depth--; if (depth === 0) { return j; } }
+    }
+    return -1;
+  }
+
+  /* The next "|" at the same depth of brackets, before to; -1 when there is none. */
+  function nextBar(lexemes, at, to) {
+    for (var j = at + 1; j < to; j++) {
+      var lx = lexemes[j];
+      if (lx.k !== "op") { continue; }
+      if (lx.v === "|") { return j; }
+      if (OPENERS[lx.v]) {
+        var close = matching(lexemes, j, to);
+        if (close < 0) { return -1; }
+        j = close;
+      }
+      if (lx.v === ")" || lx.v === "]" || lx.v === "}") { return -1; }
+    }
+    return -1;
+  }
+
+  function previous(items) {
+    for (var k = items.length - 1; k >= 0; k--) { if (items[k].t !== "space") { return items[k]; } }
+    return null;
+  }
+
+  /* "m-2" after a number or a unit ("1 N m-2"): a negative exponent of a unit. */
+  function unitNegative(lexemes, i, to, items) {
+    var lx = lexemes[i];
+    var minus = lexemes[i + 1];
+    var num = lexemes[i + 2];
+    var after = lexemes[i + 3];
+    var before = previous(items);
+    var unitBefore = before && (before.t === "mn" || (before.unit === true));
+    if (UNITS.indexOf(lx.v) < 0 || i + 2 >= to || !minus || minus.v !== "-" || !num || num.k !== "num" ||
+        (after && (after.k === "id" || after.k === "num")) || !unitBefore || items[items.length - 1].t !== "space") {
+      return null;
+    }
+    return node("sup", { b: node("mi", { v: lx.v, normal: true }), s: node("mn", { v: "−" + num.v }), unit: true });
+  }
+
+  /* Lexemes [from, to) -> list of nodes. inScript: no fractions (as in the textbooks' exponents). */
+  function parseRange(lexemes, from, to, inScript) {
+    var items = [];
+    var i = from;
+    while (i < to) {
+      var lx = lexemes[i];
+      var prev = items[items.length - 1];
+      if (lx.k === "ws") { items.push(node("space", { wide: lx.v.length > 1 })); i++; continue; }
+      if (lx.k === "num") { items.push(node("mn", { v: lx.v })); i++; continue; }
+      if (lx.k === "jp") { items.push(node("mtext", { v: lx.v })); i++; continue; }
+      if (lx.k === "id") {
+        var unit = items.length ? unitNegative(lexemes, i, to, items) : null;
+        if (unit) { items.push(unit); i += 3; continue; }
+        if (lx.v === "H1" && lexemes[i + 1] && lexemes[i + 1].v === "/" && lexemes[i + 2] && lexemes[i + 2].v === "3" && i + 2 < to) {
+          items.push(node("sub", { b: mi(lx.v[0]), s: node("mn", { v: "1/3" }), atom: true }));  /* H1/3 */
+          i += 3;
+          continue;
+        }
+        items.push.apply(items, identifier(lx.v).map(function (n) { return Object.assign({}, n, { unit: UNITS.indexOf(lx.v) >= 0 }); }));
+        i++;
+        continue;
+      }
+      if ((lx.k === "usup" || lx.k === "usub") && scriptable(prev)) {
+        items[items.length - 1] = script(prev, lx.k === "usup" ? "sup" : "sub", node("mn", { v: plainScript(lx.v) }));
+        i++;
+        continue;
+      }
+      var fence = lx.k === "op" ? fenceAt(lexemes, i, to, inScript, afterDifferential(items) ? null : prev) : null;
+      if (fence) {
+        if (fence.limits && BIG[prev && prev.t === "mo" ? prev.v : ""]) {
+          items[items.length - 1] = node("subsup", { b: prev, s: row(fence.limits[0]), p: row(fence.limits[1]) });
+        } else if (takesArgument(prev) && !afterDifferential(items) && !(prev.fn && fence.node.open === "|")) {
+          items[items.length - 1] = node("row", { c: [prev, fence.node], atom: true, app: true });
+        } else {
+          items.push(fence.node);
+        }
+        i = fence.end;
+        continue;
+      }
+      if (lx.k === "op" && (lx.v === "_" || lx.v === "^") && scriptable(prev)) {
+        var arg = scriptArgument(lexemes, i + 1, to, lx.v === "_");
+        if (arg) {
+          items[items.length - 1] = script(prev, lx.v === "_" ? "sub" : "sup", arg.node);
+          i = arg.end;
+          continue;
+        }
+      }
+      if (lx.k === "op" && lx.v === "°" && prev && prev.t === "mn") { items[items.length - 1] = atomRow([prev, mo("°")]); i++; continue; }
+      if (lx.k === "op" && lx.v === "*" && starred(prev, lexemes[i + 1])) { items[items.length - 1] = script(prev, "sup", mo("*")); i++; continue; }
+      if (lx.k === "op" && (lx.v === "'" || lx.v === "′") && isAtom(prev)) {
+        items[items.length - 1] = atomRow([prev, mo("′")]);
+        i++;
+        continue;
+      }
+      items.push(operator(lx.v, previous(items)));
+      i++;
+    }
+    var joined = combine(combineFunctions(items));
+    return inScript ? joined : fractions(joined);
+  }
+
+  /* "+" and "−" at the start, or after another operator, are signs (no space after them). */
+  function operator(v, before) {
+    var text = v === "-" ? "−" : v;
+    var sign = (text === "−" || text === "+") && (!before || (before.t === "mo" && !BIG[before.v]));
+    return sign ? node("mo", { v: text, prefix: true }) : mo(text);
+  }
+
+  /* A bracket group, a "|…|" pair or "<x>" at lexeme i: {node, end, limits} or null. */
+  function fenceAt(lexemes, i, to, inScript, prev) {
+    var lx = lexemes[i];
+    if (lx.v === "<" && lexemes[i + 1] && lexemes[i + 1].k === "id" && lexemes[i + 2] && lexemes[i + 2].v === ">" && i + 2 < to) {
+      return { node: node("fence", { open: "⟨", close: "⟩", c: parseRange(lexemes, i + 1, i + 2, inScript) }), end: i + 3 };
+    }
+    if (lx.v === "|") {
+      var bar = nextBar(lexemes, i, to);
+      if (bar <= i + 1) { return null; }
+      return { node: node("fence", { open: "|", close: "|", c: parseRange(lexemes, i + 1, bar, inScript) }), end: bar + 1 };
+    }
+    if (!OPENERS[lx.v]) { return null; }
+    var close = matching(lexemes, i, to);
+    if (close < 0) { return null; }
+    /* "v[m/s]": a bracket right after a name holds a unit, not a fraction */
+    var noFraction = inScript || (lx.v === "[" && prev && prev.t === "mi" && !prev.fn);
+    var inner = parseRange(lexemes, i + 1, close, noFraction);
+    var result = { node: node("fence", { open: lx.v, close: OPENERS[lx.v], c: inner }), end: close + 1 };
+    if (lx.v === "[") { result.limits = limits(inner); }
+    return result;
+  }
+
+  /* "[a→b]" after ∫ or Σ: the two limits, or null. */
+  function limits(inner) {
+    var at = -1;
+    inner.forEach(function (n, k) { if (n.t === "mo" && n.v === "→") { at = k; } });
+    if (at <= 0 || at >= inner.length - 1) { return null; }
+    var lower = trimSpaces(inner.slice(0, at));
+    var upper = trimSpaces(inner.slice(at + 1));
+    return lower.length && upper.length ? [lower, upper] : null;
+  }
+
+  function trimSpaces(list) {
+    var a = 0;
+    var b = list.length;
+    while (a < b && list[a].t === "space") { a++; }
+    while (b > a && list[b - 1].t === "space") { b--; }
+    return list.slice(a, b);
+  }
+
+  /* Puts a script on n. A sub then a sup (or the other way) make one subsup; an explicit "_" after
+     an implied subscript ("θv_parcel") joins the two subscripts. */
+  function script(n, kind, s) {
+    if (n.product) {  /* "πR²", "σT⁴": the script belongs to the last factor */
+      var last = n.c.length - 1;
+      return node("row", { c: n.c.slice(0, last).concat([script(n.c[last], kind, s)]), atom: true, product: true });
+    }
+    var keep = { fn: n.fn === true };
+    if (kind === "sup" && n.t === "sub") { return node("subsup", Object.assign({ b: n.b, s: n.s, p: s }, keep)); }
+    if (kind === "sub" && n.t === "sup") { return node("subsup", Object.assign({ b: n.b, s: s, p: n.s }, keep)); }
+    if (kind === "sub" && n.t === "sub" && n.atom) {
+      return node("sub", Object.assign({ b: n.b, s: row([n.s, mo(","), s]) }, keep));
+    }
+    return node(kind, Object.assign({ b: n, s: s }, keep));
+  }
+
+  /* After "_" or "^": a braced or parenthesised group, a number, "∞", or (sub) a run of letters,
+     digits, commas and Japanese / (sup) a single letter. {node, end} or null. */
+  function scriptArgument(lexemes, at, to, isSub) {
+    var lx = lexemes[at];
+    if (!lx || at >= to) { return null; }
+    if (lx.k === "op" && (lx.v === "{" || lx.v === "(")) {
+      var close = matching(lexemes, at, to);
+      if (close < 0 || close === at + 1) { return null; }
+      return { node: row(trimSpaces(parseRange(lexemes, at + 1, close, true))), end: close + 1 };
+    }
+    if (lx.v === "∞") { return { node: mi("∞"), end: at + 1 }; }
+    if (!isSub && lx.k === "num") { return { node: node("mn", { v: lx.v }), end: at + 1 }; }
+    var after = lexemes[at + 1];
+    if (!isSub && (lx.v === "-" || lx.v === "−") && after && at + 1 < to && (after.k === "num" || (after.k === "id" && SINGLE.test(after.v)))) {
+      return { node: after.k === "num" ? node("mn", { v: "−" + after.v }) : row([mo("−"), letterNode(after.v)]), end: at + 2 };
+    }
+    if (!isSub) { return lx.k === "id" && SINGLE.test(lx.v) ? { node: letterNode(lx.v), end: at + 1 } : null; }
+    var text = "";
+    var end = at;
+    while (end < to && (lexemes[end].k === "id" || lexemes[end].k === "num" || lexemes[end].k === "jp" ||
+           (lexemes[end].v === "," && end > at && end + 1 < to && /^(id|num)$/.test(lexemes[end + 1].k)))) {
+      text += lexemes[end].v;
+      end++;
+    }
+    if (!text) { return null; }
+    if (JAPANESE.test(text)) { return { node: node("mtext", { v: text }), end: end }; }
+    return { node: /^\d+$/.test(text) ? node("mn", { v: text }) : mi(text), end: end };
+  }
+
+  function isFence(n) { return Boolean(n) && n.t === "fence"; }
+
+  /* A function name and what it applies to ("cos φ", "sin²φ", "log₁₀ Z") make one operand. */
+  function combineFunctions(items) {
+    var out = [];
+    for (var k = 0; k < items.length; k++) {
+      var n = items[k];
+      var next = items[k + 1];
+      var skip = next && next.t === "space" && !next.wide ? 2 : 1;
+      var arg = items[k + skip];
+      if (n.fn && arg && isAtom(arg) && !arg.fn) {
+        out.push(atomRow([n, node("gap"), arg]));  /* a thin space after the name */
+        k += skip;
+        continue;
+      }
+      out.push(n);
+    }
+    return out;
+  }
+
+  /* Joins what reads as one operand: "∂p", "∇p", "∂²", "√x", "sqrt( … )", and a number written
+     against a letter ("4π", "2Ω"). */
+  function combine(items) {
+    var out = [];
+    for (var k = 0; k < items.length; k++) {
+      var n = items[k];
+      var next = items[k + 1];
+      var spaced = next && next.t === "space" ? items[k + 2] : null;
+      if (n.t === "mi" && n.v === "sqrt" && (isFence(next) || isFence(spaced))) {
+        var arg = isFence(next) ? next : spaced;
+        out.push(node("sqrt", { c: row(trimSpaces(arg.c)) }));
+        k += arg === spaced ? 2 : 1;
+        continue;
+      }
+      if (n.t === "row" && n.app && n.c[0].t === "mi" && n.c[0].v === "sqrt") {
+        out.push(node("sqrt", { c: row(trimSpaces(n.c[1].c)) }));
+        continue;
+      }
+      if (n.t === "mo" && n.v === "√" && isAtom(next)) {
+        out.push(node("sqrt", { c: isFence(next) && next.open !== "|" ? row(trimSpaces(next.c)) : next }));
+        k += 1;
+        continue;
+      }
+      if (n.t === "sup" && n.b.t === "mi" && n.b.v === "d" && next && isAtom(next) && !next.fn) {
+        out.push(atomRow([n, next]));  /* "d²x" in d²x/dt² */
+        k += 1;
+        continue;
+      }
+      if (((n.t === "mo" && (n.v === "∂" || n.v === "∇")) || (n.t === "sup" && n.b.t === "mo" && n.b.v === "∂")) && isAtom(next) && !next.fn) {
+        out.push(atomRow([n, next]));
+        k += 1;
+        continue;
+      }
+      if (n.t === "mn" && next && (next.t === "mi" || next.t === "sub" || next.t === "sup" || next.t === "over" || (next.atom && !next.app)) && !next.fn) {
+        out.push(atomRow([n, next]));
+        k += 1;
+        continue;
+      }
+      out.push(n);
+    }
+    return out;
+  }
+
+  /* One side of a fraction: an atom; a bare "∂" or "∂²". Its outer ( ) [ ] { } are dropped. */
+  function operand(n) {
+    if (n && ((n.t === "mo" && n.v === "∂") || (n.t === "sup" && n.b.t === "mo" && n.b.v === "∂"))) { return n; }
+    if (!isAtom(n) || n.fn) { return null; }
+    return isFence(n) && n.open !== "|" && n.open !== "⟨" ? row(trimSpaces(n.c)) : n;
+  }
+
+  /* "a / b" -> a fraction, when both sides are clear operands (at most one space on each side). */
+  function fractions(items) {
+    var out = [];
+    for (var k = 0; k < items.length; k++) {
+      var n = items[k];
+      if (!(n.t === "mo" && n.v === "/")) { out.push(n); continue; }
+      var leftAt = out.length - 1;
+      if (out[leftAt] && out[leftAt].t === "space" && !out[leftAt].wide) { leftAt--; }
+      var rightAt = k + 1;
+      if (items[rightAt] && items[rightAt].t === "space" && !items[rightAt].wide) { rightAt++; }
+      var top = leftAt >= 0 ? operand(out[leftAt]) : null;
+      var bottom = operand(items[rightAt]);
+      if (!top || !bottom) { out.push(n); continue; }
+      out.length = leftAt;
+      out.push(node("frac", { n: top, d: bottom }));
+      k = rightAt;
+    }
+    return out;
+  }
+
+  /* text -> the root node (a row) of the formula. */
+  function parseMath(text) {
+    var lexemes = lex(String(text));
+    return node("row", { c: trimSpaces(parseRange(lexemes, 0, lexemes.length, false)) });
+  }
+
+  W.pure = W.pure || {};
+  W.pure.parseMath = parseMath;
+})(typeof window !== "undefined" ? window : globalThis);
 /* The exam subjects and fields (names live here, not in the data). */
 (function () {
   "use strict";
@@ -1180,8 +1689,60 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 
   function clear(node) { while (node.firstChild) { node.removeChild(node.firstChild); } return node; }
 
-  /* mode: "text" | "formula" | "unit" (see pure.tokenize). Ids of loaded items become links. */
+  /* ---------- formulas as MathML (the tree comes from pure.parseMath, math.js) ---------- */
+
+  var MATHML = "http://www.w3.org/1998/Math/MathML";
+  var THIN = "0.17em";
+
+  function m(tag, attrs, kids) {
+    var node = document.createElementNS(MATHML, tag);
+    Object.keys(attrs || {}).forEach(function (key) { node.setAttribute(key, attrs[key]); });
+    [].concat(kids || []).forEach(function (kid) {
+      node.appendChild(typeof kid === "string" ? document.createTextNode(kid) : kid);
+    });
+    return node;
+  }
+
+  /* A single space is dropped next to an operator or a word (the operator has its own space);
+     between two letters it is a thin space ("ρ R_d T"); two or more spaces are a wide space. */
+  function mathRow(list) {
+    var out = [];
+    list.forEach(function (n, i) {
+      if (n.t !== "space") { out.push(mathNode(n)); return; }
+      if (n.wide) { out.push(m("mspace", { width: "1em" })); return; }
+      var near = [list[i - 1], list[i + 1]].some(function (x) { return x && (x.t === "mo" || x.t === "mtext"); });
+      if (!near) { out.push(m("mspace", { width: THIN })); }
+    });
+    return out;
+  }
+
+  function fenceMark(text) { return m("mo", { lspace: "0", rspace: "0" }, text); }
+
+  function mathNode(n) {
+    switch (n.t) {
+      case "mi": return m("mi", n.normal ? { mathvariant: "normal" } : {}, n.v);
+      case "mn": return m("mn", {}, n.v);
+      case "mo": return m("mo", n.prefix ? { form: "prefix", lspace: "0", rspace: "0" } : {}, n.v);
+      case "mtext": return m("mtext", {}, n.v);
+      case "gap": return m("mspace", { width: THIN });
+      case "row": return m("mrow", {}, mathRow(n.c));
+      case "fence": return m("mrow", {}, [fenceMark(n.open)].concat(mathRow(n.c), [fenceMark(n.close)]));
+      case "frac": return m("mfrac", {}, [mathNode(n.n), mathNode(n.d)]);
+      case "sqrt": return m("msqrt", {}, [mathNode(n.c)]);
+      case "sub": return m("msub", {}, [mathNode(n.b), mathNode(n.s)]);
+      case "sup": return m("msup", {}, [mathNode(n.b), mathNode(n.s)]);
+      case "subsup": return m("msubsup", {}, [mathNode(n.b), mathNode(n.s), mathNode(n.p)]);
+      case "over": return m("mi", { class: "it" }, n.b.v + "̄");  /* a letter with a bar: x̄ */
+      default: throw new Error("unknown formula node: " + n.t);
+    }
+  }
+
+  function formula(text) { return m("math", {}, [mathNode(W.pure.parseMath(text))]); }
+
+  /* mode: "text" | "formula" | "unit" (see pure.tokenize), or "math" (a formula drawn as MathML).
+     Ids of loaded items become links. */
   function rich(text, mode) {
+    if (mode === "math") { return formula(text); }
     var frag = document.createDocumentFragment();
     W.pure.tokenize(text, mode || "text").forEach(function (token) {
       if (token.k === "sup" || token.k === "sub") { frag.appendChild(el(token.k, { text: token.v })); }
@@ -2123,14 +2684,14 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   }
 
   function formulaBlock(formula) {
-    if (typeof formula === "string") { return el("div", { class: "formula" }, dom.rich(formula, "formula")); }
+    if (typeof formula === "string") { return el("div", { class: "formula" }, dom.rich(formula, "math")); }
     var rows = formula.symbols.map(function (s) {
-      return el("tr", {}, [el("td", { class: "sym" }, dom.rich(s.symbol, "formula")),
+      return el("tr", {}, [el("td", { class: "sym" }, dom.rich(s.symbol, "math")),
         el("td", {}, dom.rich(s.meaning, "text")), el("td", { class: "unit" }, dom.rich(s.unit, "unit"))]);
     });
     var head = el("tr", {}, ["記号", "意味", "単位"].map(function (t) { return el("th", { text: t }); }));
     return el("div", { class: "formula-block" }, [
-      el("div", { class: "formula" }, dom.rich(formula.expression, "formula")),
+      el("div", { class: "formula" }, dom.rich(formula.expression, "math")),
       el("div", { class: "scroll-x" }, el("table", {}, [el("thead", {}, head), el("tbody", {}, rows)])),
       el("p", {}, ["左辺: ", dom.rich(formula.left_meaning, "text")]),
       el("p", {}, ["右辺: ", dom.rich(formula.right_meaning, "text")]),
