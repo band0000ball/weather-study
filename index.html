@@ -113,6 +113,9 @@ a.row:active { background: var(--accent-soft); }
 .badge.pri-A { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 .badge.draft { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); font-weight: 700; }
 .badge.unreviewed { border-style: dashed; }
+.badge.weak { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); font-weight: 700; }
+.badge.fresh { border-color: var(--accent); color: var(--accent); }
+.badge.recent { background: var(--surface); }
 
 .banner {
   margin: 12px 0; padding: 10px 14px; border-radius: var(--radius);
@@ -125,6 +128,7 @@ a.row:active { background: var(--accent-soft); }
 }
 textarea.field { min-height: 120px; line-height: 1.7; resize: vertical; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip-label { margin: 4px 0 -2px; font-size: 0.8rem; color: var(--muted); }
 .chip {
   min-height: 44px; padding: 0 14px; font: inherit; color: var(--text); background: var(--surface);
   border: 1px solid var(--line); border-radius: 999px; cursor: pointer;
@@ -1001,6 +1005,87 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     examOptionText: examOptionText, examOptionNumbers: examOptionNumbers
   };
 })(typeof window !== "undefined" ? window : globalThis);
+/* How the questions of each knowledge item stand, from the answer records (pure; no DOM).
+   Used by the knowledge lists to show and pick weak and unanswered items. */
+(function (root) {
+  "use strict";
+  var W = root.WSE = root.WSE || {};
+  var RECENT_ANSWERS = 5;
+
+  function emptyRow() { return { total: 0, weak: 0, fresh: 0, recentRight: 0, recentCount: 0 }; }
+
+  function uniqueIds(question) {
+    return question.knowledge_ids.filter(function (id, i, all) { return all.indexOf(id) === i; });
+  }
+
+  /* questions: [{id, knowledge_ids}]; records: answers; practical: the cleaned practical weak items
+     (may be omitted). -> {knowledge id: {total, weak, fresh, recentRight, recentCount}}.
+     A question counts for every id in its knowledge_ids. weak and fresh count questions whose
+     status (statusMap, so a practical weak point counts) is weak or new. recent*: the last
+     RECENT_ANSWERS answers to any question of the item. Ids without questions are absent. */
+  function knowledgeSummary(questions, records, practical) {
+    var statuses = W.pure.statusMap(questions, records, practical);
+    var byId = Object.create(null);
+    var out = Object.create(null);
+    questions.forEach(function (q) {
+      byId[q.id] = q;
+      uniqueIds(q).forEach(function (kid) {
+        var row = out[kid] = out[kid] || emptyRow();
+        row.total += 1;
+        if (statuses[q.id] === "weak") { row.weak += 1; }
+        if (statuses[q.id] === "new") { row.fresh += 1; }
+      });
+    });
+    var answers = Object.create(null);
+    records.slice().sort(function (a, b) { return a.answeredAt - b.answeredAt; }).forEach(function (r) {
+      var q = byId[r.questionId];
+      if (!q) { return; }
+      uniqueIds(q).forEach(function (kid) { (answers[kid] = answers[kid] || []).push(r.correct === true); });
+    });
+    Object.keys(answers).forEach(function (kid) {
+      var recent = answers[kid].slice(-RECENT_ANSWERS);
+      out[kid].recentCount = recent.length;
+      out[kid].recentRight = recent.filter(Boolean).length;
+    });
+    return out;
+  }
+
+  /* mark: "" (all) | "attention" (a weak or an unanswered question) | "weak" | "new".
+     An item without questions matches only "". */
+  function matchesMark(row, mark) {
+    if (!mark) { return true; }
+    if (!row) { return false; }
+    if (mark === "weak") { return row.weak > 0; }
+    if (mark === "new") { return row.fresh > 0; }
+    return row.weak > 0 || row.fresh > 0;
+  }
+
+  /* The recent rate of right answers, or null when there is none. An item with a weak question
+     but no answers (a practical weak point) counts as 0. */
+  function recentRate(row) {
+    if (!row) { return null; }
+    if (row.recentCount) { return row.recentRight / row.recentCount; }
+    return row.weak ? 0 : null;
+  }
+
+  /* Lowest recent rate first (ties: more weak questions first, then the given order); then the
+     items with questions but no answers, then the items without questions, each in the given
+     order. The input is not changed. */
+  function orderByRecent(items, summary) {
+    return items.map(function (item, i) {
+      var row = summary[item.id];
+      var rate = recentRate(row);
+      return { item: item, i: i, g: rate !== null ? 0 : (row ? 1 : 2), r: rate || 0, w: row ? row.weak : 0 };
+    }).sort(function (a, b) { return a.g - b.g || a.r - b.r || b.w - a.w || a.i - b.i; })
+      .map(function (x) { return x.item; });
+  }
+
+  W.pure = W.pure || {};
+  W.pure.knowledgeSummary = knowledgeSummary;
+  W.pure.matchesMark = matchesMark;
+  W.pure.orderByRecent = orderByRecent;
+  W.pure.RECENT_ANSWERS = RECENT_ANSWERS;
+})(typeof window !== "undefined" ? window : globalThis);
 /* The exam subjects and fields (names live here, not in the data). */
 (function () {
   "use strict";
@@ -1744,8 +1829,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       if (mine !== generation) { return result; }
       var line = document.getElementById("practical-status");  /* the settings screen, when it is open */
       if (line) { line.textContent = statusText(); }
-      /* The records screen shows the weak points: draw it again when they changed. */
-      if (JSON.stringify(items()) !== before && /^#\/h(\?|$)/.test(location.hash) && W.render) { W.render(); }
+      /* The records screen and the knowledge lists show the weak points: draw them again when they changed. */
+      if (JSON.stringify(items()) !== before && /^#\/[hka](\/|\?|$)/.test(location.hash) && W.render) { W.render(); }
       return result;
     });
     pulling = current;
@@ -1854,20 +1939,45 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     id: "旧 ID", group: "旧 分野", subject: "旧 科目", category: "旧 区分", topic: "旧 項目名",
     answer: "旧 解答欄", past: "旧 過去問欄", review: "旧 レビュー欄", mapping_status: "旧 対応の状態"
   };
-  var filterState = { priority: "", query: "" };
+  var filterState = { priority: "", query: "", mark: "", order: "id" };
+  var MARK_CHIPS = [["", "すべて"], ["attention", "苦手か未回答"], ["weak", "苦手"], ["new", "未回答"]];
+  var ORDER_CHIPS = [["id", "番号順"], ["recent", "直近の正答率が低い順"]];
+  /* The ids of the last list shown, in its order: "次の項目へ" after solving follows it. */
+  var lastListIds = [];
+
+  /* Recomputed on each screen: the answers change while solving. */
+  function summary() {
+    return W.pure.knowledgeSummary(W.data.questions, W.history.all(), W.practical ? W.practical.items() : []);
+  }
+
+  function questionsOf(itemId) {
+    return W.data.questions.filter(function (q) { return q.knowledge_ids.indexOf(itemId) >= 0; });
+  }
 
   function itemsOfArea(areaId) {
     return W.data.knowledge.filter(function (k) { return k.group === areaId; });
   }
 
-  function applyFilter(items) {
-    return items.filter(function (item) {
+  function applyFilter(items, stats) {
+    var kept = items.filter(function (item) {
       return (!filterState.priority || item.priority === filterState.priority) &&
-        (!filterState.query || W.pure.matchesQuery(item, filterState.query));
+        (!filterState.query || W.pure.matchesQuery(item, filterState.query)) &&
+        W.pure.matchesMark(stats[item.id], filterState.mark);
     });
+    return filterState.order === "recent" ? W.pure.orderByRecent(kept, stats) : kept;
   }
 
-  function isFiltering() { return Boolean(filterState.priority || filterState.query.trim()); }
+  function isFiltering() { return Boolean(filterState.priority || filterState.query.trim() || filterState.mark); }
+
+  /* 苦手 n / 未回答 n / 直近 right/count, from the item's questions. */
+  function learnBadges(row) {
+    if (!row) { return []; }
+    var out = [];
+    if (row.weak) { out.push(dom.badge("苦手 " + row.weak, "weak")); }
+    if (row.fresh) { out.push(dom.badge("未回答 " + row.fresh + " / " + row.total, "fresh")); }
+    if (row.recentCount) { out.push(dom.badge("直近 " + row.recentRight + " / " + row.recentCount + " 正解", "recent")); }
+    return out;
+  }
 
   function statusBadges(item) {
     var out = [];
@@ -1876,10 +1986,10 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return out;
   }
 
-  function itemRow(item) {
+  function itemRow(item, stats) {
     var head = [dom.badge(item.id, "id")];
     if (item.priority) { head.push(dom.badge("重要度 " + item.priority, "pri-" + item.priority)); }
-    head = head.concat(statusBadges(item));
+    head = head.concat(statusBadges(item), learnBadges(stats[item.id]));
     return el("li", {}, el("a", { class: "row", href: "#/i/" + item.id }, [
       el("span", { class: "row-head" }, head),
       el("span", { class: "row-title", text: item.topic }),
@@ -1887,37 +1997,51 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     ]));
   }
 
-  function itemList(items) {
+  function itemList(items, stats) {
+    lastListIds = items.map(function (item) { return item.id; });
     if (!items.length) { return el("p", { class: "lead", text: "当てはまる項目がない。" }); }
     var shown = items.slice(0, MAX_RESULTS);
-    var list = el("ul", { class: "rows" }, shown.map(itemRow));
+    var list = el("ul", { class: "rows" }, shown.map(function (item) { return itemRow(item, stats); }));
     if (items.length <= MAX_RESULTS) { return list; }
     return el("div", {}, [list, el("p", { class: "lead", text: "ほかに " + (items.length - MAX_RESULTS) + " 件。条件を絞る。" })]);
   }
 
-  /* Search box and priority chips. onChange re-renders only the result part. */
-  function filterBar(onChange) {
-    var chips = el("div", { class: "chips", role: "group", "aria-label": "重要度で絞り込む" });
-    var buttons = [["", "すべて"]].concat(W.areas.PRIORITIES.map(function (p) { return [p, p]; }));
+  /* A row of chips that sets filterState[key]. */
+  function chipGroup(label, key, buttons, onChange) {
+    var chips = el("div", { class: "chips", role: "group", "aria-label": label });
     function paint() {
       [].forEach.call(chips.children, function (b, i) {
-        b.setAttribute("aria-pressed", String(buttons[i][0] === filterState.priority));
+        b.setAttribute("aria-pressed", String(buttons[i][0] === filterState[key]));
       });
     }
     buttons.forEach(function (pair) {
       chips.appendChild(el("button", { class: "chip", type: "button", text: pair[1], on: { click: function () {
-        filterState = Object.assign({}, filterState, { priority: pair[0] });
+        var change = {};
+        change[key] = pair[0];
+        filterState = Object.assign({}, filterState, change);
         paint(); onChange();
       } } }));
     });
+    paint();
+    return chips;
+  }
+
+  /* Search box, priority chips, record chips and the order. onChange re-renders only the result part. */
+  function filterBar(onChange) {
+    var priorities = [["", "すべて"]].concat(W.areas.PRIORITIES.map(function (p) { return [p, p]; }));
+    var chips = chipGroup("重要度で絞り込む", "priority", priorities, onChange);
+    var marks = chipGroup("答えた記録で絞り込む", "mark", MARK_CHIPS, onChange);
+    var orders = chipGroup("並べ方", "order", ORDER_CHIPS, onChange);
     var input = el("input", { class: "field", type: "search", value: filterState.query,
       placeholder: "文字で探す（項目名・定義）", "aria-label": "文字で探す", on: { input: function () {
         filterState = Object.assign({}, filterState, { query: input.value });
         onChange();
       } } });
     input.value = filterState.query;
-    paint();
-    return el("div", { class: "filters" }, [input, chips]);
+    return el("div", { class: "filters" }, [input,
+      el("p", { class: "chip-label", text: "重要度" }), chips,
+      el("p", { class: "chip-label", text: "答えた記録（直近は、この項目の問題への最後の " + W.pure.RECENT_ANSWERS + " 回）" }), marks,
+      el("p", { class: "chip-label", text: "並べ方" }), orders]);
   }
 
   function areaRows(areas) {
@@ -1939,7 +2063,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var box = el("div", { "aria-live": "polite" });
     function paint() {
       dom.clear(box);
-      if (isFiltering()) { box.appendChild(itemList(applyFilter(getItems()))); }
+      if (isFiltering()) { var stats = summary(); box.appendChild(itemList(applyFilter(getItems(), stats), stats)); }
+      else { lastListIds = []; }  /* no list shown: "次の項目へ" must not follow an old one */
     }
     paint();
     return { node: box, paint: paint };
@@ -1980,7 +2105,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     app.appendChild(el("h1", { text: area.id + "　" + area.name }));
     var items = itemsOfArea(area.id);
     var box = el("div", { "aria-live": "polite" });
-    function paint() { dom.clear(box).appendChild(itemList(applyFilter(items))); }
+    function paint() { var stats = summary(); dom.clear(box).appendChild(itemList(applyFilter(items, stats), stats)); }
     app.appendChild(el("p", { class: "lead", text: items.length + " 項目" }));
     app.appendChild(filterBar(paint));
     app.appendChild(box);
@@ -2041,6 +2166,42 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return el("div", { class: "pager" }, [link(same[at - 1], "＜ 前の項目"), link(same[at + 1], "次の項目 ＞")]);
   }
 
+  /* The item's questions: how they stand, and buttons to solve them (weak and unanswered first). */
+  function learnBox(item, row) {
+    var all = questionsOf(item.id);
+    var parts = [el("h2", { text: "この項目の問題" })];
+    if (!all.length) {
+      parts.push(el("p", { class: "lead", text: "この項目の問題は、まだない。" }));
+    } else {
+      var statuses = W.history.statuses();
+      var open = all.filter(function (q) { return statuses[q.id] === "weak" || statuses[q.id] === "new"; });
+      parts.push(el("p", { class: "lead", text: all.length + " 問（苦手 " + row.weak + " 問・未回答 " + row.fresh + " 問）。" +
+        (row.recentCount ? "直近 " + row.recentCount + " 回の正解 " + row.recentRight + " 回。" : "まだ答えていない。") }));
+      var buttons = [solveButton(item, all, "この項目の問題を解く（" + all.length + " 問）", "btn")];
+      if (open.length && open.length < all.length) {
+        buttons.push(solveButton(item, open, "苦手と未回答だけ解く（" + open.length + " 問）", "btn secondary"));
+      }
+      parts.push(el("div", { class: "actions" }, buttons));
+    }
+    var next = nextInList(item.id);
+    if (next) { parts.push(el("p", {}, el("a", { href: "#/i/" + next.id, text: "絞り込んだ一覧の次: " + next.id + " " + next.topic + " ＞" }))); }
+    return el("section", { class: "section learn" }, parts);
+  }
+
+  function nextInList(itemId) {
+    var at = lastListIds.indexOf(itemId);
+    return at >= 0 && at + 1 < lastListIds.length ? W.data.find(lastListIds[at + 1]) : null;
+  }
+
+  function solveButton(item, questions, label, cls) {
+    return el("button", { class: cls, type: "button", text: label, on: { click: function () {
+      var next = nextInList(item.id);
+      var links = [{ href: "#/i/" + item.id, text: "項目に戻る" }];
+      if (next) { links.push({ href: "#/i/" + next.id, text: "次の項目へ（" + next.id + "）" }); }
+      W.quiz.startFor(questions, links);
+    } } });
+  }
+
   function itemBody(item) {
     var parts = [];
     var blocks = [["定義", item.definition], ["原理", item.principle]];
@@ -2071,12 +2232,14 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     app.appendChild(el("h1", { text: item.topic }));
     var head = [dom.badge(item.id, "id")];
     if (item.priority) { head.push(dom.badge("重要度 " + item.priority, "pri-" + item.priority)); }
-    app.appendChild(el("p", { class: "row-head" }, head.concat(statusBadges(item))));
+    var row = summary()[item.id];
+    app.appendChild(el("p", { class: "row-head" }, head.concat(statusBadges(item), learnBadges(row))));
     if (item.status === "draft") {
       app.appendChild(el("p", { class: "banner", role: "note",
         text: "出典で未確認の草稿。内容が正しいとは、確かめられていない。" }));
     }
     itemBody(item).forEach(function (node) { app.appendChild(node); });
+    app.appendChild(learnBox(item, row));
     app.appendChild(recordBox(item));
     app.appendChild(pager(item));
   };
@@ -2404,17 +2567,24 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       queue = W.pure.orderByExamCount(queue, counts(), isFirst);
     }
     if (filter.count !== "all") { queue = queue.slice(0, parseInt(filter.count, 10)); }
-    begin(queue, filter, rng, false);
+    begin(queue, filter, rng, false, null);
   }
 
   /* Solve exactly these questions (used from the records screen). */
   function startWith(questions, seed) {
     var rng = W.pure.mulberry32(seed === undefined ? newSeed() : seed);
-    begin(W.pure.shuffled(questions, rng), lastFilter, rng, true);
+    begin(W.pure.shuffled(questions, rng), lastFilter, rng, true, null);
   }
 
-  function begin(queue, filter, rng, isRetry) {
-    session = { queue: queue, index: 0, rng: rng, results: [], states: [], filter: filter, retry: isRetry };
+  /* Solve these questions (used from a knowledge item): weak and unanswered ones first, each part
+     in random order. links: [{href, text}] shown on the result screen. */
+  function startFor(questions, links, seed) {
+    var rng = W.pure.mulberry32(seed === undefined ? newSeed() : seed);
+    begin(W.pure.orderForMode(questions, W.history.statuses(), "prefer", rng), lastFilter, rng, true, links);
+  }
+
+  function begin(queue, filter, rng, isRetry, links) {
+    session = { queue: queue, index: 0, rng: rng, results: [], states: [], filter: filter, retry: isRetry, links: links || null };
     if (location.hash === "#/q/run") { W.render(); } else { location.hash = "#/q/run"; }
   }
 
@@ -2533,7 +2703,9 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     app.appendChild(el("h1", { text: "結果" }));
     app.appendChild(el("p", { class: "verdict info", text: "正解 " + right + " / " + session.queue.length + " 問　得点 " + score + " / " + max + " 点" }));
     app.appendChild(el("ul", { class: "rows" }, session.results.map(resultRow)));
-    app.appendChild(el("div", { class: "actions" }, session.retry ? [
+    app.appendChild(el("div", { class: "actions" }, session.links ? session.links.map(function (link, i) {
+      return el("a", { class: i ? "btn secondary" : "btn", href: link.href, text: link.text });
+    }) : session.retry ? [
       el("a", { class: "btn", href: "#/h", text: "記録へ戻る" })
     ] : [
       el("button", { class: "btn", type: "button", text: "同じ条件で、もう一度", on: { click: function () { startSession(session.filter, newSeed()); } } }),
@@ -2541,7 +2713,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     ]));
   }
 
-  W.quiz = { startWith: startWith };
+  W.quiz = { startWith: startWith, startFor: startFor };
 
   W.views.q = function (args, query, app) {
     if (args[0] === "run") { runView(app); } else { session = null; setupView(query || {}, app); }
