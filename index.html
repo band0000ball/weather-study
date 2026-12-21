@@ -112,9 +112,9 @@ a.row:active { background: var(--accent-soft); }
 .badge.pri-S { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .badge.pri-A { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 .badge.draft { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); font-weight: 700; }
-.badge.unreviewed { border-style: dashed; }
 .badge.weak { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); font-weight: 700; }
 .badge.fresh { border-color: var(--accent); color: var(--accent); }
+.badge.done { color: var(--muted); }
 .badge.recent { background: var(--surface); }
 
 .banner {
@@ -1118,7 +1118,37 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       .map(function (x) { return x.item; });
   }
 
+  var SUBJECT_ORDER = ["general", "specialized"];
+
+  /* The past-exam questions where the item appears (in the knowledge_ids of some part), newest
+     exam first, general before specialized, then by question number. Each:
+     {exam, subject, question, parts: [part ids], count, right, last: "right" | "wrong" | null},
+     from the exam records ({exam, subject, recordedAt, answers}); last is the latest answer. */
+  function examQuestionsFor(keys, records, itemId) {
+    var hits = keys.filter(function (k) {
+      return (k.parts || []).some(function (p) { return (p.knowledge_ids || []).indexOf(itemId) >= 0; });
+    });
+    var sorted = records.slice().sort(function (a, b) { return a.recordedAt - b.recordedAt; });
+    return hits.map(function (k) {
+      var row = { exam: k.exam, subject: k.subject, question: k.question, count: 0, right: 0, last: null,
+        parts: k.parts.filter(function (p) { return (p.knowledge_ids || []).indexOf(itemId) >= 0; }).map(function (p) { return p.id; }) };
+      sorted.forEach(function (r) {
+        var chosen = r.exam === k.exam && r.subject === k.subject && r.answers ? r.answers[k.question] : null;
+        if (!/^[1-9]$/.test(String(chosen || ""))) { return; }
+        var ok = W.pure.analyzeExamAnswer(k, chosen).correct;
+        row.count += 1;
+        if (ok) { row.right += 1; }
+        row.last = ok ? "right" : "wrong";
+      });
+      return row;
+    }).sort(function (a, b) {
+      return b.exam - a.exam || SUBJECT_ORDER.indexOf(a.subject) - SUBJECT_ORDER.indexOf(b.subject) ||
+        parseInt(a.question, 10) - parseInt(b.question, 10);
+    });
+  }
+
   W.pure = W.pure || {};
+  W.pure.examQuestionsFor = examQuestionsFor;
   W.pure.knowledgeSummary = knowledgeSummary;
   W.pure.matchesMark = matchesMark;
   W.pure.orderByRecent = orderByRecent;
@@ -2535,7 +2565,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     if (!row) { return []; }
     var out = [];
     if (row.weak) { out.push(dom.badge("苦手 " + row.weak, "weak")); }
-    if (row.fresh) { out.push(dom.badge("未回答 " + row.fresh + " / " + row.total, "fresh")); }
+    out.push(dom.badge("未回答 " + row.fresh + " / " + row.total, row.fresh ? "fresh" : "done"));
     if (row.recentCount) { out.push(dom.badge("直近 " + row.recentRight + " / " + row.recentCount + " 正解", "recent")); }
     return out;
   }
@@ -2543,7 +2573,6 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   function statusBadges(item) {
     var out = [];
     if (item.status === "draft") { out.push(dom.badge("出典で未確認", "draft")); }
-    if (item.status !== "independently_reviewed") { out.push(dom.badge("独立レビュー前", "unreviewed")); }
     return out;
   }
 
@@ -2749,6 +2778,31 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return el("section", { class: "section learn" }, parts);
   }
 
+  /* The past-exam questions where the item appears: how they were answered, and a link that opens
+     the question in the app (#/x/<exam>/<subject>?q=<question>&k=<item>, which links back here). */
+  function examBox(item) {
+    var u = W.examUi;
+    var rows = W.pure.examQuestionsFor(W.data.examKeys || [], W.examLog.all(), item.id);
+    var parts = [el("h2", { text: "この項目が出た過去問" })];
+    if (!rows.length) {
+      parts.push(el("p", { class: "lead", text: "過去問の鍵には、この項目が出た問がない。" }));
+      return el("section", { class: "section exams-of-item" }, parts);
+    }
+    var solved = rows.filter(function (r) { return r.count; }).length;
+    parts.push(el("p", { class: "lead", text: rows.length + " 問（解いた " + solved + " 問・まだ解いていない " + (rows.length - solved) + " 問）。" }));
+    parts.push(el("ul", { class: "rows" }, rows.map(function (r) {
+      var href = "#/x/" + r.exam + "/" + r.subject + "?q=" + encodeURIComponent(r.question) + "&k=" + encodeURIComponent(item.id);
+      var result = r.last ? "最後は" + (r.last === "right" ? "正解" : "不正解") + "（" + r.count + " 回中 " + r.right + " 回正解）" : "まだ解いていない";
+      return el("li", { "data-exam": r.exam + "-" + r.subject + "-" + r.question }, el("a", { class: "row", href: href }, [
+        el("span", { class: "row-head" }, [dom.badge(r.last === "wrong" ? "不正解" : r.last === "right" ? "正解" : "未回答",
+          r.last === "wrong" ? "weak" : r.last === "right" ? "done" : "fresh")]),
+        el("span", { class: "row-title", text: u.examName(r.exam, r.subject) + "　問 " + r.question }),
+        el("span", { class: "sub", text: "この項目の部分: " + r.parts.map(u.partName).join("・") + "　" + result })
+      ]));
+    })));
+    return el("section", { class: "section exams-of-item" }, parts);
+  }
+
   function nextInList(itemId) {
     var at = lastListIds.indexOf(itemId);
     return at >= 0 && at + 1 < lastListIds.length ? W.data.find(lastListIds[at + 1]) : null;
@@ -2801,6 +2855,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     }
     itemBody(item).forEach(function (node) { app.appendChild(node); });
     app.appendChild(learnBox(item, row));
+    app.appendChild(examBox(item));
     app.appendChild(recordBox(item));
     app.appendChild(pager(item));
   };
@@ -3786,12 +3841,12 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     if (!args[2] && !W.examSolve.ready()) { loadingView(exam, args[1], app); return; }
     if (args[2] === "input" || (!args[2] && !W.examSolve.hasImages(exam, args[1]))) { recordView(exam, args[1], app); return; }
     if (args[2]) { resultView(exam, args[1], args[2], app); return; }
-    W.examSolve.view(exam, args[1], app);
+    W.examSolve.view(exam, args[1], app, query);
   };
 
   W.examUi = {
     circled: circled, examName: examName, crumbs: crumbs, keysFor: keysFor,
-    judgeDetails: judgeDetails, resultHref: resultHref, previousRecords: previousRecords, listInto: listInto
+    judgeDetails: judgeDetails, partName: partName, resultHref: resultHref, previousRecords: previousRecords, listInto: listInto
   };
 })();
 /* Solving a past exam in the app (#/x/<exam>/<subject>): one question image at a time, the verdict
@@ -3981,10 +4036,21 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 
   /* ---------- the screen ---------- */
 
-  function view(exam, subject, app) {
+  /* query.q: the question to show first (from a knowledge item); query.k: that item, linked back to. */
+  function view(exam, subject, app, query) {
     var u = W.examUi;
     var keys = u.keysFor(exam, subject);
     var draft = readDraft(exam, subject);
+    var asked = query && query.q ? keys.map(function (k) { return k.question; }).indexOf(query.q) : -1;
+    if (asked >= 0) { draft = Object.assign({}, draft, { index: asked }); writeDraft(draft); }
+    var back = query && query.k ? W.data.find(query.k) : null;
+    /* q is used once: it is taken off the address (without a new render), so a reload or a way
+       back here goes on from where the solving got to, not from q again. */
+    if (query && query.q && window.history && window.history.replaceState) {
+      try {
+        window.history.replaceState(window.history.state, "", "#/x/" + exam + "/" + subject + (back ? "?k=" + encodeURIComponent(back.id) : ""));
+      } catch (e) { /* the address keeps q; only the first question shown is affected */ }
+    }
     draft.index = Math.min(Math.max(draft.index, 0), keys.length - 1);
 
     function redraw() {
@@ -4009,6 +4075,9 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       var chosen = draft.answers[key.question] || null;
       var message = el("p", { class: "verdict wrong", role: "alert", hidden: !problem, text: problem || "" });
       app.appendChild(u.crumbs(u.examName(exam, subject)));
+      if (back) {
+        app.appendChild(el("p", {}, el("a", { class: "back-item", href: "#/i/" + back.id, text: "＜ 項目に戻る（" + back.id + " " + back.topic + "）" })));
+      }
       app.appendChild(el("h1", { text: u.examName(exam, subject) + "\u3000問 " + key.question + " / " + keys.length }));
       if (recordFailed) {
         app.appendChild(el("p", { class: "banner", role: "status", text: "この端末では、答えを保存できない。この画面を閉じると、答えは消える。「記録」から書き出すと残せる。" }));
