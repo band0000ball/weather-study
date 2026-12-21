@@ -115,6 +115,11 @@ a.row:active { background: var(--accent-soft); }
 .badge.weak { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); font-weight: 700; }
 .badge.fresh { border-color: var(--accent); color: var(--accent); }
 .badge.done { color: var(--muted); }
+.resume { margin: 0 0 16px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-soft); }
+.resume-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.resume-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+.resume-text { font-weight: 700; }
+.resume-actions { display: flex; gap: 8px; }
 .badge.recent { background: var(--surface); }
 
 .banner {
@@ -2662,6 +2667,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 
   function homeView(args, query, app) {
     app.appendChild(el("h1", { text: "知識" }));
+    var going = W.resume.box();
+    if (going) { app.appendChild(going); }
     app.appendChild(el("p", { class: "lead", text: countText() }));
     var results = resultsBox(function () { return W.data.knowledge; });
     app.appendChild(filterBar(results.paint));
@@ -3135,6 +3142,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   var el = dom.el;
   var COUNTS = ["5", "10", "20", "all"];
   var session = null;
+  var SAVE_KEY = "wse.quiz.session.v1";
   var lastFilter = { subject: "", area: "", difficulty: "", type: "", mode: "all", exam: "", order: "random", count: "10" };
   var MODES = [["all", "すべて"], ["new", "未学習だけ"], ["weak", "苦手（間違えた問題）だけ"], ["prefer", "未学習と苦手を優先"]];
   var EXAMS = [["", "すべて"], ["seen", "過去問に出た要点だけ"], ["multi", "過去問に2回以上出た要点だけ"]];
@@ -3183,25 +3191,113 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       queue = W.pure.orderByExamCount(queue, counts(), isFirst);
     }
     if (filter.count !== "all") { queue = queue.slice(0, parseInt(filter.count, 10)); }
-    begin(queue, filter, rng, false, null);
+    begin(queue, filter, rng, false, null, seed);
   }
 
   /* Solve exactly these questions (used from the records screen). */
   function startWith(questions, seed) {
-    var rng = W.pure.mulberry32(seed === undefined ? newSeed() : seed);
-    begin(W.pure.shuffled(questions, rng), lastFilter, rng, true, null);
+    var s = seed === undefined ? newSeed() : seed;
+    var rng = W.pure.mulberry32(s);
+    begin(W.pure.shuffled(questions, rng), lastFilter, rng, true, null, s);
   }
 
   /* Solve these questions (used from a knowledge item): weak and unanswered ones first, each part
      in random order. links: [{href, text}] shown on the result screen. */
   function startFor(questions, links, seed) {
-    var rng = W.pure.mulberry32(seed === undefined ? newSeed() : seed);
-    begin(W.pure.orderForMode(questions, W.history.statuses(), "prefer", rng), lastFilter, rng, true, links);
+    var s = seed === undefined ? newSeed() : seed;
+    var rng = W.pure.mulberry32(s);
+    begin(W.pure.orderForMode(questions, W.history.statuses(), "prefer", rng), lastFilter, rng, true, links, s);
   }
 
-  function begin(queue, filter, rng, isRetry, links) {
-    session = { queue: queue, index: 0, rng: rng, results: [], states: [], filter: filter, retry: isRetry, links: links || null };
+  function begin(queue, filter, rng, isRetry, links, seed) {
+    session = { queue: queue, index: 0, rng: rng, results: [], states: [], filter: filter, retry: isRetry, links: links || null,
+      seed: seed >>> 0 };
+    save();
     if (location.hash === "#/q/run") { W.render(); } else { location.hash = "#/q/run"; }
+  }
+
+  /* ---------- the quiz being solved, kept in localStorage (#403) ----------
+     iOS drops the page when Safari is closed; the quiz is written at each answer and move, so
+     opening the page again goes on from the same question. An unfinished quiz stays until a new
+     one starts, "やめる" or the records are erased; a finished one (its result is shown again)
+     until a new one starts or the records are erased. The answers themselves are in the history. */
+  var questionIndex = null;
+
+  function storage() {
+    try { return window.localStorage; } catch (e) { return null; }
+  }
+
+  function save() {
+    var s = storage();
+    if (!s || !session) { return; }
+    try {
+      s.setItem(SAVE_KEY, JSON.stringify({ v: 1, ids: session.queue.map(function (q) { return q.id; }), index: session.index,
+        states: session.states, results: session.results, filter: session.filter, retry: session.retry,
+        links: session.links, seed: session.seed, savedAt: Date.now() }));
+    } catch (e) {
+      /* kept in memory only: closing the page loses the place, not the answers. An older quiz
+         must not come back in its place. */
+      clearSaved();
+    }
+  }
+
+  function clearSaved() {
+    var s = storage();
+    try { if (s) { s.removeItem(SAVE_KEY); } } catch (e) { /* nothing to clear */ }
+  }
+
+  /* The saved quiz as a session, or null when there is none or it does not fit the data any more. */
+  function loadSaved() {
+    var s = storage();
+    var saved = null;
+    try { saved = s ? JSON.parse(s.getItem(SAVE_KEY) || "null") : null; } catch (e) { saved = null; }
+    if (!saved || saved.v !== 1 || !Array.isArray(saved.ids) || !saved.ids.length || !Array.isArray(saved.states) ||
+        !Array.isArray(saved.results) || typeof saved.index !== "number") { return null; }
+    if (!questionIndex) {
+      questionIndex = Object.create(null);
+      W.data.questions.forEach(function (q) { questionIndex[q.id] = q; });
+    }
+    var queue = saved.ids.map(function (id) { return questionIndex[id] || null; });
+    var states = saved.states.map(function (st) { return st && typeof st === "object" ? st : {}; });
+    /* After a data update a question may be gone or have other choices: the quiz is dropped
+       rather than shown wrongly. */
+    if (queue.some(function (q, i) { return !q || !fitsQuestion(q, states[i]); })) { clearSaved(); return null; }
+    var index = Math.min(Math.max(saved.index | 0, 0), queue.length);
+    var seed = (saved.seed >>> 0) + index + saved.results.length;
+    return { queue: queue, index: index, rng: W.pure.mulberry32(seed >>> 0), results: saved.results, states: states,
+      filter: saved.filter && typeof saved.filter === "object" ? Object.assign({}, lastFilter, saved.filter) : lastFilter,
+      retry: Boolean(saved.retry), links: Array.isArray(saved.links) ? saved.links.filter(isAppLink) : null, seed: saved.seed >>> 0 };
+  }
+
+  /* The saved order and chosen choice of a single-choice question name its choices exactly. */
+  function fitsQuestion(q, state) {
+    if (!state) { return true; }
+    if (q.type !== "single_choice") { return !state.order; }
+    var ids = q.choices.map(function (c) { return c.id; });
+    if (state.order && (!Array.isArray(state.order) || state.order.length !== ids.length ||
+        state.order.some(function (id) { return ids.indexOf(id) < 0; }))) { return false; }
+    var answer = state.answer;
+    return !answer || Boolean(answer.response && ids.indexOf(answer.response.chosen) >= 0);
+  }
+
+  function isAppLink(link) {
+    return Boolean(link) && /^#\//.test(String(link.href || "")) && typeof link.text === "string";
+  }
+
+  /* The quiz to offer going on with: {index, total}, or null when none is unfinished. */
+  function pending() {
+    var current = session || loadSaved();
+    return current && current.index < current.queue.length ? { index: current.index, total: current.queue.length } : null;
+  }
+
+  function resume() {
+    session = session || loadSaved();
+    if (session) { location.hash = "#/q/run"; }
+  }
+
+  function discard() {
+    session = null;
+    clearSaved();
   }
 
   /* ---------- setup ---------- */
@@ -3234,6 +3330,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   function setupView(query, app) {
     var source = query && query.source === "exams" ? "exams" : "questions";
     app.appendChild(el("h1", { text: "問題を解く" }));
+    var going = W.resume.box();
+    if (going) { app.appendChild(going); }
     app.appendChild(sourceSelect(source));
     if (source === "exams") { W.examUi.listInto(app); return; }
     if (!W.data.questions.length) {
@@ -3281,6 +3379,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   /* ---------- run and result ---------- */
 
   function runView(app) {
+    session = session || loadSaved();
     if (!session) { location.hash = "#/q"; return; }
     if (session.index >= session.queue.length) { resultView(app); return; }
     var q = session.queue[session.index];
@@ -3289,13 +3388,14 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var box = el("div");
     app.appendChild(box);
     var state = session.states[session.index] || (session.states[session.index] = {});
-    function go(step) { session = Object.assign({}, session, { index: session.index + step }); W.render(); }
+    function go(step) { session = Object.assign({}, session, { index: session.index + step }); save(); W.render(); }
     var nextButton = el("button", { class: "btn", type: "button", text: isLast ? "結果を見る" : "次の問題へ",
       disabled: !state.answer, on: { click: function () { go(1); } } });
     var prevButton = el("button", { class: "btn secondary", type: "button", text: "前の問題",
       disabled: session.index === 0, on: { click: function () { go(-1); } } });
     W.question.render(q, { rng: session.rng, hideAreas: W.store.get("hideAreas"), state: state,
-      onAnswered: function (rec) { session.results.push(rec); nextButton.disabled = false; } }, box);
+      onAnswered: function (rec) { session.results.push(rec); save(); nextButton.disabled = false; } }, box);
+    save();  /* the choice order drawn for this question */
     /* Fixed to the bottom of the screen; the spacer keeps the last line of the page above it. */
     app.appendChild(el("div", { class: "quiz-nav-space", "aria-hidden": "true" }));
     app.appendChild(el("nav", { class: "quiz-nav", "aria-label": "問題の移動" }, [prevButton, nextButton]));
@@ -3329,10 +3429,10 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     ]));
   }
 
-  W.quiz = { startWith: startWith, startFor: startFor };
+  W.quiz = { startWith: startWith, startFor: startFor, pending: pending, resume: resume, discard: discard };
 
   W.views.q = function (args, query, app) {
-    if (args[0] === "run") { runView(app); } else { session = null; setupView(query || {}, app); }
+    if (args[0] === "run") { runView(app); } else { setupView(query || {}, app); }
   };
 })();
 /* Records screen (#/h): per-area numbers, weak questions to retry, the weak points found in the
@@ -3477,6 +3577,9 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
           confirming = false;
           W.history.clear();
           W.examLog.clear();
+          /* The quiz and the exams being solved point at the erased records (#403). */
+          if (W.quiz) { W.quiz.discard(); }
+          if (W.examSolve) { W.examSolve.discardAll(); }
           flash = "記録を消した。";
           W.render();
         } } }),
@@ -3889,10 +3992,16 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   }
 
   /* ---------- the exam being solved: the question shown and the record it is saved into (its
-     recordedAt); kept in sessionStorage so a reload goes on with the same record ---------- */
+     recordedAt); kept in localStorage so a reload, or opening the page again after iOS dropped it
+     (Safari closed), goes on with the same record (#403). Older versions kept it in sessionStorage,
+     which is still read. ---------- */
 
   function session() {
     try { return window.sessionStorage; } catch (e) { return null; }
+  }
+
+  function local() {
+    try { return window.localStorage; } catch (e) { return null; }
   }
 
   /* One draft per exam and subject, so starting another exam does not drop the first one.
@@ -3915,7 +4024,12 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
   function readDraft(exam, subject) {
     var kept = memoryDrafts[draftKey(exam, subject)];
     if (kept) { return kept; }
+    var l = local();
     var s = session();
+    try {
+      var stored = l ? parseDraft(l.getItem(draftKey(exam, subject)), exam, subject) : null;
+      if (stored) { return stored; }
+    } catch (e) { /* a broken draft is read from the older place, or starts over */ }
     try {
       /* DRAFT_KEY alone is where one draft for all exams was kept before. */
       var saved = s ? parseDraft(s.getItem(draftKey(exam, subject)), exam, subject) || parseDraft(s.getItem(DRAFT_KEY), exam, subject) : null;
@@ -3924,12 +4038,18 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return { exam: exam, subject: subject, index: 0, answers: {}, recordedAt: null };
   }
 
+  /* Writes the draft and returns it. Another tab may have answered into the same record since
+     (the draft is shared through localStorage): its answers are kept, this tab's win. */
   function writeDraft(draft) {
-    memoryDrafts[draftKey(draft.exam, draft.subject)] = draft;
-    var s = session();
+    var stored = storedDraft(draft.exam, draft.subject);
+    var merged = stored && draft.recordedAt && stored.recordedAt === draft.recordedAt
+      ? Object.assign({}, draft, { answers: Object.assign({}, stored.answers, draft.answers) }) : draft;
+    memoryDrafts[draftKey(draft.exam, draft.subject)] = merged;
+    var l = local();
     try {
-      if (s) { s.setItem(draftKey(draft.exam, draft.subject), JSON.stringify(draft)); }
+      if (l) { l.setItem(draftKey(draft.exam, draft.subject), JSON.stringify(merged)); }
     } catch (e) { /* the place is kept in memory; the answers themselves are in the record */ }
+    return merged;
   }
 
   /* Writes the answers of the draft into its record. -> the saved record, or null (with a message). */
@@ -3939,8 +4059,31 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return put ? put.record : null;
   }
 
+  function storedDraft(exam, subject) {
+    var l = local();
+    try { return l ? parseDraft(l.getItem(draftKey(exam, subject)), exam, subject) : null; } catch (e) { return null; }
+  }
+
+  /* Every exam being solved is dropped (when the records are erased). */
+  function clearAllDrafts() {
+    Object.keys(memoryDrafts).forEach(function (name) { delete memoryDrafts[name]; });
+    [local(), session()].forEach(function (store) {
+      try {
+        if (!store) { return; }
+        var names = [];
+        for (var i = 0; i < store.length; i += 1) {
+          var name = store.key(i);
+          if (name === DRAFT_KEY || (name && name.indexOf(DRAFT_KEY + ":") === 0)) { names.push(name); }
+        }
+        names.forEach(function (name) { store.removeItem(name); });
+      } catch (e) { /* nothing more can be cleared */ }
+    });
+  }
+
   function clearDraft(exam, subject) {
     delete memoryDrafts[draftKey(exam, subject)];
+    var l = local();
+    try { if (l) { l.removeItem(draftKey(exam, subject)); } } catch (e) { /* nothing to clear */ }
     var s = session();
     try {
       if (!s) { return; }
@@ -4042,7 +4185,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var keys = u.keysFor(exam, subject);
     var draft = readDraft(exam, subject);
     var asked = query && query.q ? keys.map(function (k) { return k.question; }).indexOf(query.q) : -1;
-    if (asked >= 0) { draft = Object.assign({}, draft, { index: asked }); writeDraft(draft); }
+    if (asked >= 0) { draft = writeDraft(Object.assign({}, draft, { index: asked })); }
     var back = query && query.k ? W.data.find(query.k) : null;
     /* q is used once: it is taken off the address (without a new render), so a reload or a way
        back here goes on from where the solving got to, not from q again. */
@@ -4054,7 +4197,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     draft.index = Math.min(Math.max(draft.index, 0), keys.length - 1);
 
     function redraw() {
-      writeDraft(draft);
+      draft = writeDraft(draft);
       while (app.firstChild) { app.removeChild(app.firstChild); }
       draw();
       window.scrollTo(0, 0);
@@ -4063,8 +4206,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     function pick(n) {
       var answers = Object.assign({}, draft.answers);
       answers[keys[draft.index].question] = n;
-      draft = Object.assign({}, draft, { answers: answers, recordedAt: draft.recordedAt || Date.now() });
-      writeDraft(draft);
+      draft = writeDraft(Object.assign({}, draft, { answers: answers, recordedAt: draft.recordedAt || Date.now() }));
       var saved = saveAnswers(draft);
       while (app.firstChild) { app.removeChild(app.firstChild); }
       draw(saved ? "" : "記録できなかった（記録の数が上限に達している）。");
@@ -4106,7 +4248,77 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     draw();
   }
 
-  W.examSolve = { view: view, hasImages: hasImages, ready: ready, whenReady: whenReady };
+  /* The exams being solved, with at least one answer: [{exam, subject, answered, total}],
+     newest exam first. Read from localStorage and from this page's memory. */
+  function drafts() {
+    var found = Object.create(null);
+    var l = local();
+    try {
+      for (var i = 0; l && i < l.length; i += 1) {
+        var name = l.key(i);
+        var m = name && name.indexOf(DRAFT_KEY + ":") === 0 ? /^(\d+)-(general|specialized)$/.exec(name.slice(DRAFT_KEY.length + 1)) : null;
+        var d = m ? parseDraft(l.getItem(name), parseInt(m[1], 10), m[2]) : null;
+        if (d) { found[name] = d; }
+      }
+    } catch (e) { /* drafts that cannot be read are not offered */ }
+    Object.keys(memoryDrafts).forEach(function (name) { found[name] = memoryDrafts[name]; });
+    return Object.keys(found).map(function (name) {
+      var d = found[name];
+      return { exam: d.exam, subject: d.subject, answered: Object.keys(d.answers).length, total: W.examUi.keysFor(d.exam, d.subject).length };
+    }).filter(function (d) { return d.answered > 0 && d.total > 0; })
+      .sort(function (a, b) { return b.exam - a.exam || (a.subject === b.subject ? 0 : a.subject === "general" ? -1 : 1); });
+  }
+
+  W.examSolve = { view: view, hasImages: hasImages, ready: ready, whenReady: whenReady, drafts: drafts,
+    discard: clearDraft, discardAll: clearAllDrafts };
+})();
+/* "解きかけ" on the knowledge home and the question tab (#403): the quiz and the past exams being
+   solved, kept in localStorage, so they can be gone on with after iOS dropped the page. */
+(function () {
+  "use strict";
+  var W = window.WSE = window.WSE || {};
+  var el = W.dom.el;
+
+  function quizRow(pending, onChange) {
+    return el("li", { class: "resume-row" }, [
+      el("span", { class: "resume-text", text: "解きかけの問題（第 " + (pending.index + 1) + " 問 / 全 " + pending.total + " 問）" }),
+      el("span", { class: "resume-actions" }, [
+        el("button", { class: "btn", type: "button", text: "続ける", on: { click: function () { W.quiz.resume(); } } }),
+        el("button", { class: "btn secondary", type: "button", text: "やめる", on: { click: function () { W.quiz.discard(); onChange(); } } })
+      ])
+    ]);
+  }
+
+  /* やめる drops the place only: the answers made are already in the exam's record. */
+  function examRow(d, onChange) {
+    return el("li", { class: "resume-row" }, [
+      el("span", { class: "resume-text", text: "解きかけの過去問: " + W.examUi.examName(d.exam, d.subject) + "（" + d.total + " 問中 " + d.answered + " 問に答えた）" }),
+      el("span", { class: "resume-actions" }, [
+        el("a", { class: "btn", href: "#/x/" + d.exam + "/" + d.subject, text: "続ける" }),
+        el("button", { class: "btn secondary", type: "button", text: "やめる",
+          on: { click: function () { W.examSolve.discard(d.exam, d.subject); onChange(); } } })
+      ])
+    ]);
+  }
+
+  /* The box to put at the top of a screen, or null when nothing is being solved. */
+  function box() {
+    function exams() { return W.examSolve ? W.examSolve.drafts() : []; }
+    var pending = W.quiz ? W.quiz.pending() : null;
+    if (!pending && !exams().length) { return null; }
+    var node = el("section", { class: "resume", "aria-label": "解きかけ" });
+    function paint() {
+      W.dom.clear(node);
+      var now = W.quiz ? W.quiz.pending() : null;
+      var rows = (now ? [quizRow(now, paint)] : []).concat(exams().map(function (d) { return examRow(d, paint); }));
+      if (!rows.length) { node.remove(); return; }
+      node.appendChild(el("ul", { class: "resume-list" }, rows));
+    }
+    paint();
+    return node;
+  }
+
+  W.resume = { box: box };
 })();
 /* Settings screen and build information. */
 (function () {
