@@ -239,6 +239,10 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 .xexp li { margin: 8px 0; line-height: 1.6; }
 .xexp-head { display: block; font-weight: 700; }
 .xexplain .btn { margin-top: 8px; width: 100%; }
+/* #604: the explanation folded under each question on the result screen */
+.xfold { margin: 10px 0 0; padding: 4px 10px; }
+.xfold[open] summary { margin-bottom: 8px; }
+.xright .btn { margin-top: 8px; width: 100%; }
 [hidden] { display: none !important; }
 .evidence ul { margin: 4px 0 0; padding-left: 1.2em; }
 .evidence li { margin: 4px 0; }
@@ -3895,11 +3899,29 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     return kids;
   }
 
-  function wrongQuestion(key, chosen) {
+  function questionHead(key, chosen) {
     var right = key.answers.map(circled).join("・");
-    var head = "問 " + key.question + "　" + (chosen ? "選んだ " + circled(chosen) : "未回答") + "　正答 " + right;
-    var kids = [el("span", { class: "row-title", text: head })].concat(judgeDetails(key, chosen));
+    return "問 " + key.question + "　" + (chosen ? "選んだ " + circled(chosen) : "未回答") + "　正答 " + right;
+  }
+
+  /* #604: a folded box with the question's figure (once the images are read) and its explanation;
+     null for a question without explanations. */
+  function explanationFold(exam, subject, key) {
+    var explained = W.examSolve.explanation(key);
+    if (!explained) { return null; }
+    var figure = W.examSolve.ready() ? W.examSolve.figure(exam, subject, key) : null;
+    return el("details", { class: "xfold" }, [el("summary", { text: "問題と解説を見る" }), figure, explained]);
+  }
+
+  function wrongQuestion(exam, subject, key, chosen) {
+    var kids = [el("span", { class: "row-title", text: questionHead(key, chosen) })].concat(judgeDetails(key, chosen));
+    kids.push(explanationFold(exam, subject, key));
     return el("li", { class: "xwrong", "data-question": key.question }, el("div", { class: "row" }, kids));
+  }
+
+  function rightQuestion(exam, subject, key, chosen) {
+    var kids = [el("span", { class: "row-title", text: questionHead(key, chosen) }), explanationFold(exam, subject, key)];
+    return el("li", { class: "xright", "data-question": key.question }, el("div", { class: "row" }, kids));
   }
 
   function resultView(exam, subject, at, app) {
@@ -3915,12 +3937,23 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
     var score = W.pure.scoreExamRecord(W.data.examKeys, record);
     app.appendChild(el("p", { class: "verdict info", text: dateText(record.recordedAt, true) + "　正解 " + score.correct + " / " + score.total +
       " 問　正答率 " + percent(score.correct, score.total) + (score.answered < score.total ? "　未回答 " + (score.total - score.answered) + " 問" : "") }));
-    var wrong = keys.filter(function (k) { return !W.pure.analyzeExamAnswer(k, record.answers[k.question]).correct; });
+    var isRight = function (k) { return W.pure.analyzeExamAnswer(k, record.answers[k.question]).correct; };
+    var wrong = keys.filter(function (k) { return !isRight(k); });
+    var right = keys.filter(isRight);
     app.appendChild(el("h2", { text: "間違えた問（" + wrong.length + " 問）" }));
     if (!wrong.length) {
       app.appendChild(el("p", { class: "lead", text: "間違えた問は、ない。" }));
     } else {
-      app.appendChild(el("ul", { class: "rows" }, wrong.map(function (k) { return wrongQuestion(k, record.answers[k.question] || null); })));
+      app.appendChild(el("ul", { class: "rows" }, wrong.map(function (k) { return wrongQuestion(exam, subject, k, record.answers[k.question] || null); })));
+    }
+    if (right.length) {
+      app.appendChild(el("h2", { text: "正解した問（" + right.length + " 問）" }));
+      app.appendChild(el("ul", { class: "rows" }, right.map(function (k) { return rightQuestion(exam, subject, k, record.answers[k.question]); })));
+    }
+    /* The figures come once the question images are read; the screen is drawn again then. */
+    if (!W.examSolve.ready()) {
+      var hash = location.hash;
+      W.examSolve.whenReady(function () { if (location.hash === hash) { W.render(); } });
     }
     app.appendChild(el("div", { class: "actions" }, [
       el("a", { class: "btn", href: "#/x/weak", text: "苦手のまとめを見る" }),
@@ -4353,8 +4386,9 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
       .sort(function (a, b) { return b.exam - a.exam || (a.subject === b.subject ? 0 : a.subject === "general" ? -1 : 1); });
   }
 
+  /* #604: the result screen shows the same figure and explanation for each question. */
   W.examSolve = { view: view, hasImages: hasImages, ready: ready, whenReady: whenReady, drafts: drafts,
-    discard: clearDraft, discardAll: clearAllDrafts };
+    discard: clearDraft, discardAll: clearAllDrafts, figure: figure, explanation: explanation };
 })();
 /* "解きかけ" on the knowledge home and the question tab (#403): the quiz and the past exams being
    solved, kept in localStorage, so they can be gone on with after iOS dropped the page. */
